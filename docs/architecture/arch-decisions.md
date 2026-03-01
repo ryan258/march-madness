@@ -1,4 +1,5 @@
 # Architectural Decisions — ETC (Easier to Change)
+> See also: [boundaries.md](boundaries.md) | [state.md](state.md) | [execution-context.md](execution-context.md)
 
 ## Core Decisions
 
@@ -38,24 +39,11 @@
 - Absorbs upstream schema drift from sportsdataverse version changes
 - **ETC**: when the upstream API renames a column, add the new name to the candidates list
 
-## Workarounds in the Codebase
+## Workarounds
 
-### ESPN API Instability
-- API is undocumented; round detection uses keyword scanning of status text as fallback
-- Retry with exponential backoff on 429/5xx; 404 returns `None` (not an error)
-- **If ESPN changes**: modify `espn_client.py` and `tournament_scraper.py` only
-
-### sportsdataverse Fallback
-- Python package sometimes fails for specific seasons
-- Fallback: direct parquet download from GitHub releases
-- **If both fail**: returns empty DataFrame; pipeline imputes missing data
-
-### Power-of-2 Bracket Padding
-- Real tournaments may have play-in games or incomplete data
-- UI pads with BYE teams (seed 16, empty features) to reach next power of 2
-- **If format changes**: modify padding logic in `streamlit_app.py` only
-
-### Hardcoded Constants Outside Config
-- `ROUND_WEIGHTS`, `SEED_DEFAULTS`, `TOURNAMENT_DATES`, `MANUAL_OVERRIDES` are in source, not config
-- These change rarely and benefit from proximity to the code that uses them
-- **Rule**: if a constant needs seasonal updates, move it to `config.yaml`
+| Issue | Mitigation | Change scope |
+|-------|-----------|--------------|
+| ESPN API undocumented | Retry + backoff on 429/5xx; keyword-scan fallback for round detection | `espn_client.py`, `tournament_scraper.py` |
+| sportsdataverse failures | Direct parquet download from GitHub releases; empty DataFrame on total failure | `sdv_loader.py` |
+| Non-power-of-2 brackets | Pad with BYE teams (seed 16, empty features) | `streamlit_app.py` |
+| Hardcoded constants (`ROUND_WEIGHTS`, `SEED_DEFAULTS`, `TOURNAMENT_DATES`, `MANUAL_OVERRIDES`) | Kept in source near usage; move to `config.yaml` only if they need seasonal updates | Per-module |

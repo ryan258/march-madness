@@ -1,4 +1,5 @@
 # Tech Stack — Hard Constraints
+> See also: [boundaries.md](boundaries.md) | [arch-decisions.md](arch-decisions.md) | [execution-context.md](execution-context.md)
 
 ## Runtime
 - Python 3.10+ required (uses `str | Path` union syntax)

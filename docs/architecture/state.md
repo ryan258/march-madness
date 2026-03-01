@@ -1,4 +1,5 @@
 # State — Orthogonality Map
+> See also: [boundaries.md](boundaries.md) | [execution-context.md](execution-context.md) | [arch-decisions.md](arch-decisions.md)
 
 ## Principle: No module should produce side effects in another module's state.
 

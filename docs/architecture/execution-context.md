@@ -1,4 +1,5 @@
 # Execution Context — Pragmatic Paranoia
+> See also: [boundaries.md](boundaries.md) | [state.md](state.md) | [tech-stack.md](tech-stack.md)
 
 ## Principle: Assume every external call will fail. Every dataset will be incomplete.
 
@@ -22,10 +23,9 @@
 - **Rule**: any new division operation must floor the denominator to a safe minimum
 
 ### Pattern 4: Missing Feature Absorption
-- `predict_matchup()` uses `.get(key, 0)` for all 11 feature lookups
-- A model trained on 8 features will still work when given 11 (extras ignored by model)
-- A model trained on 11 features will still work when given 8 (missing diffs = 0)
-- **Rule**: never assume feature completeness at prediction time
+- `predict_matchup()` uses `.get(key, 0)` for 10 of 11 features; seed uses `.get("seed", 8)`
+- A model trained on fewer features still works — missing diffs default to 0 (neutral)
+- **Rule**: never assume feature completeness at prediction time; always use `.get()` with a sensible default
 
 ### Pattern 5: Import Guards for Optional Dependencies
 - `train_xgboost()` wraps `from xgboost import XGBClassifier` in try/except
@@ -37,27 +37,8 @@
 - Used in all four feature modules to absorb upstream schema changes
 - **Rule**: never hardcode a single column name when the source is an external API
 
-## Execution Flow
-
-### Pipeline Sequence (data → features → model → bracket)
-1. `espn_client` / `sdv_loader` / `barttorvik_client` → raw parquets (cached)
-2. `builder.py` orchestrates all feature modules → `features.parquet`
-3. `dataset.py` merges features + tournament results → matchup DataFrame
-4. `train.py` fits model → `bracket_model.joblib`
-5. `predict.py` + `bracket.py` → bracket picks
-
-### Streamlit Execution
-- Entry: `streamlit run src/app/streamlit_app.py`
-- `sys.path` is manually prepended with project root at startup
-- Caching: `@st.cache_data` (DataFrames) / `@st.cache_resource` (model)
-- Model loaded once per process, never reloaded unless filename changes
-- Each "Generate Bracket" click constructs fresh `BracketTeam` objects (avoids stale `reach_prob`)
-
-### Matplotlib Backend
-- `evaluate.py` sets `matplotlib.use("Agg")` before any plot import
-- **Rule**: never use interactive matplotlib backends in this codebase
-
 ## Defensive Checklist for New Code
+> See also: [boundaries.md](boundaries.md) for layer contracts, [state.md](state.md) for mutation rules
 - [ ] External call? Wrap in try/except, return `None` or empty DataFrame
 - [ ] Division? Floor denominator to safe minimum
 - [ ] Column access? Use `_find_col()` or `.get()` with default

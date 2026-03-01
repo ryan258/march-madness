@@ -1,4 +1,5 @@
 # Boundaries — Design by Contract
+> See also: [state.md](state.md) | [execution-context.md](execution-context.md) | [arch-decisions.md](arch-decisions.md)
 
 ## Layer Contracts
 
@@ -6,7 +7,7 @@
 - **Inputs**: season integers, ESPN team IDs (int), date strings
 - **Outputs**: `pd.DataFrame` or `None`
 - **Contract**: every public function returns `pd.DataFrame()` (empty) on failure, never raises
-- **Exception**: `BarttovikClient.load_from_csv()` raises `ValueError` on missing required columns
+- **CONTRACT VIOLATION**: `BarttovikClient.load_from_csv()` raises `ValueError` on missing columns — callers must wrap in try/except to maintain the no-raise guarantee
 - `ESPNClient._get()` returns `None` on 404 (logged as warning), `None` on any `RequestException`
 - All fetched data is cached to parquet before returning — callers may get stale data on re-run
 - `team_mapping.py` bridges Barttorvik names to ESPN IDs; match priority: exact > manual override > normalized
