@@ -32,3 +32,6 @@ models/*.png
 
 # Environment
 .env
+.gitnexus
+.claude
+.pytest_cache
