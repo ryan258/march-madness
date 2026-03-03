@@ -2,6 +2,8 @@
 
 import pandas as pd
 
+from src.features.column_utils import find_col
+
 
 POWER_CONFERENCES = {"ACC", "Big 12", "Big East", "Big Ten", "Pac-12", "SEC", "AAC"}
 
@@ -32,17 +34,17 @@ def compute_upset_propensity(
     if col_map:
         df = df.rename(columns=col_map)
 
-    team_id_col = _find_col(df, ["team_id", "team_uid", "teamid"])
-    season_col = _find_col(df, ["season"])
-    conf_col = _find_col(
+    team_id_col = find_col(df, ["team_id", "team_uid", "teamid"])
+    season_col = find_col(df, ["season"])
+    conf_col = find_col(
         df, ["team_conference", "conference", "conference_name", "team_conference_name"]
     )
-    fgm_col = _find_col(df, ["field_goals_made", "fieldgoalsmade", "fgm"])
-    fga_col = _find_col(df, ["field_goals_attempted", "fieldgoalsattempted", "fga"])
-    fg3m_col = _find_col(
+    fgm_col = find_col(df, ["field_goals_made", "fieldgoalsmade", "fgm"])
+    fga_col = find_col(df, ["field_goals_attempted", "fieldgoalsattempted", "fga"])
+    fg3m_col = find_col(
         df, ["three_point_field_goals_made", "threepointfieldgoalsmade", "fg3m", "three_point_makes"]
     )
-    to_col = _find_col(df, ["turnovers", "to"])
+    to_col = find_col(df, ["turnovers", "to"])
 
     if team_id_col is None or season_col is None:
         raise ValueError(f"Cannot find required columns. Available: {list(df.columns)[:20]}")
@@ -57,8 +59,8 @@ def compute_upset_propensity(
     efg_pct = (fgm + 0.5 * fg3m) / fga_safe
 
     # Estimate possessions for turnover rate
-    fta_col = _find_col(df, ["free_throws_attempted", "freethrowsattempted", "fta"])
-    oreb_col = _find_col(df, ["offensive_rebounds", "offensiverebounds", "oreb"])
+    fta_col = find_col(df, ["free_throws_attempted", "freethrowsattempted", "fta"])
+    oreb_col = find_col(df, ["offensive_rebounds", "offensiverebounds", "oreb"])
     fta = df[fta_col].fillna(0) if fta_col else pd.Series(0, index=df.index)
     oreb = df[oreb_col].fillna(0) if oreb_col else pd.Series(0, index=df.index)
     possessions = (fga - oreb + to + 0.475 * fta).clip(lower=1)
@@ -93,14 +95,3 @@ def compute_upset_propensity(
 
     result = result.rename(columns={"_upset_raw": "upset_propensity"})
     return result[["team_id", "season", "upset_propensity"]]
-
-
-def _find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
-    for c in candidates:
-        if c in df.columns:
-            return c
-    lower_cols = {col.lower(): col for col in df.columns}
-    for c in candidates:
-        if c.lower() in lower_cols:
-            return lower_cols[c.lower()]
-    return None

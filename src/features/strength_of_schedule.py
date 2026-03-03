@@ -2,6 +2,8 @@
 
 import pandas as pd
 
+from src.features.column_utils import find_col
+
 
 def compute_strength_of_schedule(team_boxscores: pd.DataFrame) -> pd.DataFrame:
     """Compute SOS as avg point differential weighted by opponent win percentage.
@@ -18,13 +20,13 @@ def compute_strength_of_schedule(team_boxscores: pd.DataFrame) -> pd.DataFrame:
     if col_map:
         df = df.rename(columns=col_map)
 
-    team_id_col = _find_col(df, ["team_id", "team_uid", "teamid"])
-    season_col = _find_col(df, ["season"])
-    points_col = _find_col(df, ["team_score", "points", "pts"])
-    opp_id_col = _find_col(
+    team_id_col = find_col(df, ["team_id", "team_uid", "teamid"])
+    season_col = find_col(df, ["season"])
+    points_col = find_col(df, ["team_score", "points", "pts"])
+    opp_id_col = find_col(
         df, ["opponent_team_id", "opponent_id", "opp_team_id", "opponentteamid"]
     )
-    opp_points_col = _find_col(
+    opp_points_col = find_col(
         df, ["opponent_team_score", "opp_points", "opponent_points", "opp_pts"]
     )
 
@@ -69,14 +71,3 @@ def compute_strength_of_schedule(team_boxscores: pd.DataFrame) -> pd.DataFrame:
     )
 
     return result[["team_id", "season", "sos"]]
-
-
-def _find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
-    for c in candidates:
-        if c in df.columns:
-            return c
-    lower_cols = {col.lower(): col for col in df.columns}
-    for c in candidates:
-        if c.lower() in lower_cols:
-            return lower_cols[c.lower()]
-    return None

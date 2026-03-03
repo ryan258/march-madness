@@ -3,6 +3,8 @@
 import numpy as np
 import pandas as pd
 
+from src.features.column_utils import find_col
+
 
 def compute_momentum(
     team_boxscores: pd.DataFrame,
@@ -26,11 +28,11 @@ def compute_momentum(
     if col_map:
         df = df.rename(columns=col_map)
 
-    team_id_col = _find_col(df, ["team_id", "team_uid", "teamid"])
-    season_col = _find_col(df, ["season"])
-    date_col = _find_col(df, ["game_date", "date", "game_date_time"])
-    points_col = _find_col(df, ["team_score", "points", "pts"])
-    opp_points_col = _find_col(
+    team_id_col = find_col(df, ["team_id", "team_uid", "teamid"])
+    season_col = find_col(df, ["season"])
+    date_col = find_col(df, ["game_date", "date", "game_date_time"])
+    points_col = find_col(df, ["team_score", "points", "pts"])
+    opp_points_col = find_col(
         df, ["opponent_team_score", "opp_points", "opponent_points", "opp_pts"]
     )
 
@@ -66,14 +68,3 @@ def compute_momentum(
         results.append({"team_id": team, "season": season, "momentum": weighted_avg})
 
     return pd.DataFrame(results)
-
-
-def _find_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
-    for c in candidates:
-        if c in df.columns:
-            return c
-    lower_cols = {col.lower(): col for col in df.columns}
-    for c in candidates:
-        if c.lower() in lower_cols:
-            return lower_cols[c.lower()]
-    return None

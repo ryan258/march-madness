@@ -3,7 +3,7 @@
 import numpy as np
 import pandas as pd
 
-from src.model.dataset import DIFF_COLS, FEATURE_COLS
+from src.model.dataset import DIFF_COLS, build_matchup_diffs
 
 
 def predict_matchup(
@@ -15,42 +15,14 @@ def predict_matchup(
 
     Returns probability that team_1 wins (0.0 to 1.0).
     """
-    diffs = {}
-    diffs["efficiency_diff"] = (
-        team_1_features.get("efficiency_ratio", 0) - team_2_features.get("efficiency_ratio", 0)
-    )
-    diffs["off_efficiency_diff"] = (
-        team_1_features.get("off_efficiency", 0) - team_2_features.get("off_efficiency", 0)
-    )
-    diffs["def_efficiency_diff"] = (
-        team_1_features.get("def_efficiency", 0) - team_2_features.get("def_efficiency", 0)
-    )
-    diffs["momentum_diff"] = (
-        team_1_features.get("momentum", 0) - team_2_features.get("momentum", 0)
-    )
-    diffs["sos_diff"] = (
-        team_1_features.get("sos", 0) - team_2_features.get("sos", 0)
-    )
-    diffs["upset_diff"] = (
-        team_1_features.get("upset_propensity", 0) - team_2_features.get("upset_propensity", 0)
-    )
-    diffs["seed_diff"] = (
-        team_1_features.get("seed", 8) - team_2_features.get("seed", 8)
-    )
-    diffs["adj_o_diff"] = (
-        team_1_features.get("adj_o", 0) - team_2_features.get("adj_o", 0)
-    )
-    diffs["adj_d_diff"] = (
-        team_1_features.get("adj_d", 0) - team_2_features.get("adj_d", 0)
-    )
-    diffs["adj_tempo_diff"] = (
-        team_1_features.get("adj_tempo", 0) - team_2_features.get("adj_tempo", 0)
-    )
-    diffs["luck_diff"] = (
-        team_1_features.get("luck", 0) - team_2_features.get("luck", 0)
+    diffs = build_matchup_diffs(
+        team_1_features,
+        team_2_features,
+        seed_1=team_1_features.get("seed", 8),
+        seed_2=team_2_features.get("seed", 8),
     )
 
-    X = np.array([[diffs[c] for c in DIFF_COLS]])
+    X = np.array([[diffs.get(c, 0.0) for c in DIFF_COLS]])
     prob = model.predict_proba(X)[0, 1]
     return float(prob)
 

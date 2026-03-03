@@ -34,7 +34,7 @@ TOURNAMENT_DATES = {
 
 
 def scrape_tournament_results(
-    config: Config, seasons: list[int] | None = None
+    config: Config, seasons: list[int] | None = None, force_refresh: bool = False
 ) -> pd.DataFrame:
     """Scrape historical tournament results from ESPN API.
 
@@ -43,27 +43,81 @@ def scrape_tournament_results(
         seed_2, team_2_id, team_2_name, score_2, team_1_win
     """
     cache_path = config.tournament_data_path / "tournament_results.parquet"
-    if data_exists(cache_path):
-        return load_parquet(cache_path)
+    requested_seasons = sorted({int(s) for s in (seasons if seasons is not None else config.seasons)})
+    scrapeable_seasons = [s for s in requested_seasons if s in TOURNAMENT_DATES]
+    skipped_seasons = [s for s in requested_seasons if s not in TOURNAMENT_DATES]
+    if skipped_seasons:
+        logger.info(
+            "Skipping seasons without configured tournament dates: %s",
+            skipped_seasons,
+        )
 
-    if seasons is None:
-        seasons = [s for s in config.seasons if s in TOURNAMENT_DATES]
+    cached_full = pd.DataFrame()
+    cached_subset = pd.DataFrame()
+    seasons_to_fetch = scrapeable_seasons
+
+    if data_exists(cache_path) and not force_refresh:
+        cached_full = load_parquet(cache_path)
+        if "season" in cached_full.columns:
+            season_vals = pd.to_numeric(cached_full["season"], errors="coerce")
+            cached_full = cached_full.loc[season_vals.notna()].copy()
+            cached_full["season"] = season_vals.loc[cached_full.index].astype(int)
+            cached_subset = cached_full[cached_full["season"].isin(scrapeable_seasons)].copy()
+
+            cached_seasons = set(cached_subset["season"].unique())
+            seasons_to_fetch = [s for s in scrapeable_seasons if s not in cached_seasons]
+            if not seasons_to_fetch:
+                return cached_subset.reset_index(drop=True)
+            logger.info(
+                "Cached tournament results missing seasons %s; fetching incremental update",
+                seasons_to_fetch,
+            )
+        else:
+            return cached_full
+
+    if not seasons_to_fetch and not cached_subset.empty:
+        return cached_subset.reset_index(drop=True)
 
     client = ESPNClient(config)
-    all_games = []
-
-    for season in seasons:
+    all_games: list[dict] = []
+    for season in seasons_to_fetch:
         logger.info("Scraping tournament results for %d", season)
         games = _scrape_season(client, season)
         all_games.extend(games)
 
-    if not all_games:
+    fetched_df = pd.DataFrame(all_games) if all_games else pd.DataFrame()
+    if fetched_df.empty and cached_subset.empty:
         logger.warning("No tournament results scraped")
         return pd.DataFrame()
 
-    df = pd.DataFrame(all_games)
-    save_parquet(df, cache_path)
-    return df
+    if not fetched_df.empty:
+        if not cached_full.empty and not force_refresh:
+            cache_out = pd.concat([cached_full, fetched_df], ignore_index=True)
+        else:
+            cache_out = fetched_df
+
+        if "game_id" in cache_out.columns:
+            cache_out = cache_out.drop_duplicates(subset=["season", "game_id"], keep="last")
+        else:
+            cache_out = cache_out.drop_duplicates()
+        save_parquet(cache_out, cache_path)
+
+    if fetched_df.empty:
+        result = cached_subset
+    elif cached_subset.empty:
+        result = fetched_df
+    else:
+        result = pd.concat([cached_subset, fetched_df], ignore_index=True)
+        if "game_id" in result.columns:
+            result = result.drop_duplicates(subset=["season", "game_id"], keep="last")
+        else:
+            result = result.drop_duplicates()
+
+    if "season" in result.columns:
+        season_vals = pd.to_numeric(result["season"], errors="coerce")
+        result = result.loc[season_vals.isin(scrapeable_seasons)]
+
+    return result.reset_index(drop=True)
 
 
 def _scrape_season(client: ESPNClient, season: int) -> list[dict]:

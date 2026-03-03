@@ -10,7 +10,6 @@ logger = logging.getLogger(__name__)
 # Known mismatches between Barttorvik and ESPN naming
 MANUAL_OVERRIDES = {
     "Connecticut": "UConn",
-    "UConn": "Connecticut",
     "NC State": "North Carolina State",
     "North Carolina St.": "North Carolina State",
     "LSU": "Louisiana State",

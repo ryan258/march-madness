@@ -35,7 +35,11 @@ def build_features(config: Config, force: bool = False) -> pd.DataFrame:
 
     # Load raw data
     logger.info("Loading team boxscores...")
-    boxscores = load_mbb_team_boxscores(config.seasons, config.raw_data_path)
+    boxscores = load_mbb_team_boxscores(
+        config.seasons,
+        config.raw_data_path,
+        force_refresh=force,
+    )
 
     if boxscores.empty:
         logger.warning("No boxscore data available")

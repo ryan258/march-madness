@@ -433,6 +433,17 @@ def render_pool_optimizer_tab(
         st.warning(f"No features for season {selected_season}")
         return
 
+    tournament = load_tournament_results()
+    season_tourney = tournament[tournament["season"] == selected_season] if not tournament.empty else pd.DataFrame()
+    seed_map: dict[str, int] = {}
+    if not season_tourney.empty:
+        team_1_seeds = season_tourney[["team_1_id", "seed_1"]].drop_duplicates("team_1_id")
+        team_2_seeds = season_tourney[["team_2_id", "seed_2"]].drop_duplicates("team_2_id")
+        for _, row in team_1_seeds.iterrows():
+            seed_map[str(row["team_1_id"])] = int(row["seed_1"])
+        for _, row in team_2_seeds.iterrows():
+            seed_map[str(row["team_2_id"])] = int(row["seed_2"])
+
     # Data loading section
     col_left, col_right = st.columns(2)
 
@@ -443,8 +454,8 @@ def render_pool_optimizer_tab(
         st.subheader("Barttorvik Data")
         bart_upload = st.file_uploader("Upload Barttorvik CSV", type="csv", key="bart_csv")
         if bart_upload is not None:
-            from src.data.barttorvik_client import BarttovikClient
-            barttorvik_df = BarttovikClient.load_from_csv(bart_upload)
+            from src.data.barttorvik_client import BarttorvikClient
+            barttorvik_df = BarttorvikClient.load_from_csv(bart_upload)
             st.success(f"Loaded {len(barttorvik_df)} teams from CSV")
         else:
             config = load_config()
@@ -454,9 +465,9 @@ def render_pool_optimizer_tab(
                 st.info(f"Using cached Barttorvik data ({len(barttorvik_df)} teams)")
             else:
                 if st.button("Fetch from Barttorvik"):
-                    from src.data.barttorvik_client import BarttovikClient
+                    from src.data.barttorvik_client import BarttorvikClient
                     with st.spinner("Fetching Barttorvik rankings..."):
-                        client = BarttovikClient()
+                        client = BarttorvikClient()
                         barttorvik_df = client.fetch_and_cache(
                             selected_season, config.external_data_path,
                         )
@@ -499,7 +510,12 @@ def render_pool_optimizer_tab(
         leverage_rows = []
         for _, row in season_features.iterrows():
             tid = str(row["team_id"])
-            seed = int(row.get("seed", 8)) if "seed" in row.index else 8
+            if tid in seed_map:
+                seed = seed_map[tid]
+            elif "seed" in row.index:
+                seed = int(row.get("seed", 8))
+            else:
+                seed = 8
             pcts = PublicPicksLoader.get_pick_pct_for_team(
                 seed, None, public_picks_df if not public_picks_df.empty else None,
             )
@@ -519,9 +535,6 @@ def render_pool_optimizer_tab(
 
     # Generate bracket
     st.subheader("Generate Optimized Bracket")
-
-    tournament = load_tournament_results()
-    season_tourney = tournament[tournament["season"] == selected_season] if not tournament.empty else pd.DataFrame()
 
     if season_tourney.empty:
         st.info("No tournament data for this season. Cannot generate bracket.")

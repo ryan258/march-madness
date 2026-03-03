@@ -13,8 +13,18 @@ from src.data.storage import save_parquet
 
 logger = logging.getLogger(__name__)
 
+# Known list payload indexes in Barttorvik's historical JSON format.
+_TEAM_NAME_IDX = 0
+_CONF_IDX = 2
+_BARTHAG_IDX = 3
+_ADJ_O_IDX = 5
+_ADJ_D_IDX = 6
+_ADJ_TEMPO_IDX = 19
+_LUCK_IDX = 41
+_MIN_LIST_ENTRY_LEN = _LUCK_IDX + 1
 
-class BarttovikClient:
+
+class BarttorvikClient:
     """Barttorvik API client with retry logic and rate limiting."""
 
     RATE_LIMIT_SECONDS = 1.0
@@ -61,25 +71,80 @@ class BarttovikClient:
             logger.warning("Empty response from Barttorvik for season %d", season)
             return pd.DataFrame()
 
+        entries = data
+        if isinstance(data, dict):
+            # Defensive fallback in case endpoint changes from list -> dict wrapper.
+            entries = data.get("teams") or data.get("data") or data.get("results") or []
+
+        if not isinstance(entries, list):
+            logger.warning(
+                "Unexpected Barttorvik payload type for season %d: %s",
+                season,
+                type(entries).__name__,
+            )
+            return pd.DataFrame()
+
         rows = []
-        for entry in data:
-            try:
-                rows.append({
-                    "team_name": entry[0] if isinstance(entry, list) else entry.get("team", ""),
-                    "adj_o": float(entry[5] if isinstance(entry, list) else entry.get("adjoe", 0)),
-                    "adj_d": float(entry[6] if isinstance(entry, list) else entry.get("adjde", 0)),
-                    "adj_tempo": float(entry[19] if isinstance(entry, list) else entry.get("adj_tempo", 0)),
-                    "barthag": float(entry[3] if isinstance(entry, list) else entry.get("barthag", 0)),
-                    "luck": float(entry[41] if isinstance(entry, list) else entry.get("luck", 0)),
-                    "conf": entry[2] if isinstance(entry, list) else entry.get("conf", ""),
-                })
-            except (IndexError, KeyError, ValueError, TypeError):
+        skipped = 0
+        for entry in entries:
+            parsed = self._parse_entry(entry, season)
+            if parsed is None:
+                skipped += 1
                 continue
+            rows.append(parsed)
+
+        if skipped:
+            logger.warning(
+                "Skipped %d malformed Barttorvik entries for season %d",
+                skipped,
+                season,
+            )
 
         df = pd.DataFrame(rows)
         df["season"] = season
         logger.info("Fetched %d teams from Barttorvik for season %d", len(df), season)
         return df
+
+    def _parse_entry(self, entry: list | dict, season: int) -> dict | None:
+        """Parse one ranking entry from Barttorvik list or dict payload."""
+        if isinstance(entry, list):
+            if len(entry) < _MIN_LIST_ENTRY_LEN:
+                logger.warning(
+                    "Barttorvik list entry too short for season %d (len=%d, expected>=%d)",
+                    season,
+                    len(entry),
+                    _MIN_LIST_ENTRY_LEN,
+                )
+                return None
+            return {
+                "team_name": str(entry[_TEAM_NAME_IDX]),
+                "adj_o": self._to_float(entry[_ADJ_O_IDX]),
+                "adj_d": self._to_float(entry[_ADJ_D_IDX]),
+                "adj_tempo": self._to_float(entry[_ADJ_TEMPO_IDX]),
+                "barthag": self._to_float(entry[_BARTHAG_IDX]),
+                "luck": self._to_float(entry[_LUCK_IDX]),
+                "conf": str(entry[_CONF_IDX]),
+            }
+
+        if isinstance(entry, dict):
+            return {
+                "team_name": str(entry.get("team", "")),
+                "adj_o": self._to_float(entry.get("adjoe", 0)),
+                "adj_d": self._to_float(entry.get("adjde", 0)),
+                "adj_tempo": self._to_float(entry.get("adj_tempo", 0)),
+                "barthag": self._to_float(entry.get("barthag", 0)),
+                "luck": self._to_float(entry.get("luck", 0)),
+                "conf": str(entry.get("conf", "")),
+            }
+
+        return None
+
+    @staticmethod
+    def _to_float(value: object, default: float = 0.0) -> float:
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
 
     def fetch_and_cache(self, season: int, cache_dir: Path) -> pd.DataFrame:
         """Fetch rankings and cache to parquet."""
@@ -108,3 +173,7 @@ class BarttovikClient:
             raise ValueError(f"CSV missing required columns: {missing}")
 
         return df
+
+
+# Backward-compatible alias for existing imports.
+BarttovikClient = BarttorvikClient

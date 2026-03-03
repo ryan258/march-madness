@@ -1,19 +1,56 @@
 """Build symmetry-augmented matchup pairs for training."""
 
+from collections.abc import Mapping
+
 import pandas as pd
 
 
-FEATURE_COLS = [
-    "efficiency_ratio", "off_efficiency", "def_efficiency",
-    "momentum", "sos", "upset_propensity",
-    "adj_o", "adj_d", "adj_tempo", "luck",
+FEATURE_DIFF_SPECS = [
+    ("efficiency_ratio", "efficiency_diff"),
+    ("off_efficiency", "off_efficiency_diff"),
+    ("def_efficiency", "def_efficiency_diff"),
+    ("momentum", "momentum_diff"),
+    ("sos", "sos_diff"),
+    ("upset_propensity", "upset_diff"),
+    ("adj_o", "adj_o_diff"),
+    ("adj_d", "adj_d_diff"),
+    ("adj_tempo", "adj_tempo_diff"),
+    ("luck", "luck_diff"),
 ]
+
+FEATURE_COLS = [feature for feature, _ in FEATURE_DIFF_SPECS]
 
 DIFF_COLS = [
     "efficiency_diff", "off_efficiency_diff", "def_efficiency_diff",
     "momentum_diff", "sos_diff", "upset_diff", "seed_diff",
     "adj_o_diff", "adj_d_diff", "adj_tempo_diff", "luck_diff",
 ]
+
+
+def build_matchup_diffs(
+    team_1_features: Mapping[str, object],
+    team_2_features: Mapping[str, object],
+    seed_1: object = 8,
+    seed_2: object = 8,
+) -> dict[str, float]:
+    """Build a DIFF_COLS-compatible feature delta dict for one matchup."""
+    diffs: dict[str, float] = {}
+    for feature_name, diff_name in FEATURE_DIFF_SPECS:
+        diffs[diff_name] = _to_float(team_1_features.get(feature_name, 0)) - _to_float(
+            team_2_features.get(feature_name, 0)
+        )
+
+    # Defensive efficiency metrics are "lower is better", but we keep team_1 - team_2
+    # for backward compatibility with existing trained models and coefficients.
+    diffs["seed_diff"] = _to_float(seed_1, default=8.0) - _to_float(seed_2, default=8.0)
+    return diffs
+
+
+def _to_float(value: object, default: float = 0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def build_matchup_dataset(
@@ -67,18 +104,12 @@ def build_matchup_dataset(
     if merged.empty:
         return pd.DataFrame()
 
-    # Compute feature deltas (team_1 - team_2)
-    merged["efficiency_diff"] = merged.get("efficiency_ratio_1", 0) - merged.get("efficiency_ratio_2", 0)
-    merged["off_efficiency_diff"] = merged.get("off_efficiency_1", 0) - merged.get("off_efficiency_2", 0)
-    merged["def_efficiency_diff"] = merged.get("def_efficiency_1", 0) - merged.get("def_efficiency_2", 0)
-    merged["momentum_diff"] = merged.get("momentum_1", 0) - merged.get("momentum_2", 0)
-    merged["sos_diff"] = merged.get("sos_1", 0) - merged.get("sos_2", 0)
-    merged["upset_diff"] = merged.get("upset_propensity_1", 0) - merged.get("upset_propensity_2", 0)
-    merged["seed_diff"] = merged["seed_1"] - merged["seed_2"]
-    merged["adj_o_diff"] = merged.get("adj_o_1", 0) - merged.get("adj_o_2", 0)
-    merged["adj_d_diff"] = merged.get("adj_d_1", 0) - merged.get("adj_d_2", 0)
-    merged["adj_tempo_diff"] = merged.get("adj_tempo_1", 0) - merged.get("adj_tempo_2", 0)
-    merged["luck_diff"] = merged.get("luck_1", 0) - merged.get("luck_2", 0)
+    # Compute feature deltas (team_1 - team_2) from one shared definition.
+    for feature_name, diff_name in FEATURE_DIFF_SPECS:
+        merged[diff_name] = merged.get(f"{feature_name}_1", 0) - merged.get(
+            f"{feature_name}_2", 0
+        )
+    merged["seed_diff"] = merged.get("seed_1", 8) - merged.get("seed_2", 8)
 
     # Use only diff columns that were actually computed
     available_diff_cols = [c for c in DIFF_COLS if c in merged.columns]
