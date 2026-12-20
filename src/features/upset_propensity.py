@@ -2,7 +2,8 @@
 
 import pandas as pd
 
-from src.features.column_utils import find_col
+from src.data.boxscores import POSSESSION_COLUMNS, select_boxscore_columns
+from src.features.efficiency import compute_possessions
 
 
 POWER_CONFERENCES = {"ACC", "Big 12", "Big East", "Big Ten", "Pac-12", "SEC", "AAC"}
@@ -24,74 +25,30 @@ def compute_upset_propensity(
     if power_conferences is None:
         power_conferences = POWER_CONFERENCES
 
-    df = team_boxscores.copy()
+    df = select_boxscore_columns(team_boxscores)
+    group_cols = ["team_id", "season"]
+    if missing := set(group_cols) - set(df.columns):
+        raise ValueError(f"Cannot compute upset propensity without: {', '.join(sorted(missing))}")
 
-    col_map = {}
-    for col in df.columns:
-        lower = col.lower().replace(" ", "_")
-        if lower != col:
-            col_map[col] = lower
-    if col_map:
-        df = df.rename(columns=col_map)
+    stats = {"field_goals_made", "three_point_field_goals_made", *POSSESSION_COLUMNS}
+    if not stats.issubset(df.columns) or "team_conference" not in df:
+        return df[group_cols].drop_duplicates().assign(upset_propensity=float("nan"))
 
-    team_id_col = find_col(df, ["team_id", "team_uid", "teamid"])
-    season_col = find_col(df, ["season"])
-    conf_col = find_col(
-        df, ["team_conference", "conference", "conference_name", "team_conference_name"]
-    )
-    fgm_col = find_col(df, ["field_goals_made", "fieldgoalsmade", "fgm"])
-    fga_col = find_col(df, ["field_goals_attempted", "fieldgoalsattempted", "fga"])
-    fg3m_col = find_col(
-        df, ["three_point_field_goals_made", "threepointfieldgoalsmade", "fg3m", "three_point_makes"]
-    )
-    to_col = find_col(df, ["turnovers", "to"])
-
-    if team_id_col is None or season_col is None:
-        raise ValueError(f"Cannot find required columns. Available: {list(df.columns)[:20]}")
-
-    # Compute eFG%
-    fgm = df[fgm_col].fillna(0) if fgm_col else pd.Series(0, index=df.index)
-    fga = df[fga_col].fillna(1) if fga_col else pd.Series(1, index=df.index)
-    fg3m = df[fg3m_col].fillna(0) if fg3m_col else pd.Series(0, index=df.index)
-    to = df[to_col].fillna(0) if to_col else pd.Series(0, index=df.index)
-
-    fga_safe = fga.clip(lower=1)
-    efg_pct = (fgm + 0.5 * fg3m) / fga_safe
-
-    # Estimate possessions for turnover rate
-    fta_col = find_col(df, ["free_throws_attempted", "freethrowsattempted", "fta"])
-    oreb_col = find_col(df, ["offensive_rebounds", "offensiverebounds", "oreb"])
-    fta = df[fta_col].fillna(0) if fta_col else pd.Series(0, index=df.index)
-    oreb = df[oreb_col].fillna(0) if oreb_col else pd.Series(0, index=df.index)
-    possessions = (fga - oreb + to + 0.475 * fta).clip(lower=1)
-    to_rate = to / possessions
-
-    df["_efg_pct"] = efg_pct
-    df["_to_rate"] = to_rate
-    df["_upset_raw"] = efg_pct * (1 - to_rate)
+    fgm = pd.to_numeric(df["field_goals_made"], errors="coerce")
+    fga = pd.to_numeric(df["field_goals_attempted"], errors="coerce")
+    fg3m = pd.to_numeric(df["three_point_field_goals_made"], errors="coerce")
+    turnovers = pd.to_numeric(df["turnovers"], errors="coerce")
+    efg_pct = (fgm + 0.5 * fg3m) / fga.clip(lower=1)
+    turnover_rate = (turnovers / compute_possessions(df).clip(lower=1)).clip(0, 1)
+    df["upset_propensity"] = efg_pct * (1 - turnover_rate)
 
     # Aggregate per team per season
-    group_cols = [team_id_col, season_col]
-
-    result = (
-        df.groupby(group_cols)
-        .agg(_upset_raw=("_upset_raw", "mean"))
-        .reset_index()
-        .rename(columns={team_id_col: "team_id", season_col: "season"})
+    df["team_conference"] = df["team_conference"].astype("string").str.strip().str.casefold().replace("", pd.NA)
+    result = df.groupby(group_cols, as_index=False).agg(
+        upset_propensity=("upset_propensity", "mean"),
+        conference=("team_conference", lambda names: names.mode().get(0)),
     )
-
-    # Zero out power conference teams
-    if conf_col and conf_col in df.columns:
-        # Determine each team's conference by mode (most common)
-        team_conf = (
-            df.groupby([team_id_col, season_col])[conf_col]
-            .agg(lambda x: x.mode().iloc[0] if len(x.mode()) > 0 else "Unknown")
-            .reset_index()
-            .rename(columns={team_id_col: "team_id", season_col: "season", conf_col: "_conf"})
-        )
-        result = result.merge(team_conf, on=["team_id", "season"], how="left")
-        result.loc[result["_conf"].isin(power_conferences), "_upset_raw"] = 0.0
-        result = result.drop(columns=["_conf"])
-
-    result = result.rename(columns={"_upset_raw": "upset_propensity"})
+    power_names = {name.strip().casefold() for name in power_conferences}
+    result.loc[result["conference"].isna(), "upset_propensity"] = float("nan")
+    result.loc[result["conference"].isin(power_names), "upset_propensity"] = 0.0
     return result[["team_id", "season", "upset_propensity"]]

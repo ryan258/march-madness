@@ -1,5 +1,6 @@
 """Advanced metrics from Barttorvik data."""
 
+import numpy as np
 import pandas as pd
 
 
@@ -27,25 +28,24 @@ def compute_advanced_metrics(barttorvik_df: pd.DataFrame) -> pd.DataFrame:
     if missing:
         raise ValueError(f"Missing required columns: {missing}")
 
-    # Fill optional columns with defaults
-    if "adj_tempo" not in df.columns:
-        df["adj_tempo"] = 67.5
-    if "luck" not in df.columns:
-        df["luck"] = 0.0
+    for column in ("adj_o", "adj_d", "adj_tempo", "luck"):
+        if column not in df:
+            df[column] = np.nan
+        values = pd.to_numeric(df[column], errors="coerce")
+        valid = np.isfinite(values)
+        if column != "luck":
+            valid &= values > 0
+        df[column] = values.where(valid)
 
-    # Compute rankings per season
-    # adj_o_rank: rank descending (higher offense = rank 1)
-    df["adj_o_rank"] = df.groupby("season")["adj_o"].rank(
-        ascending=False, method="min"
-    ).astype(int)
-
-    # adj_d_rank: rank ascending (lower defense = rank 1, better)
-    df["adj_d_rank"] = df.groupby("season")["adj_d"].rank(
-        ascending=True, method="min"
-    ).astype(int)
+    snapshot_keys = ["season"] + (["as_of"] if "as_of" in df else [])
+    if "adj_o_rank" not in df:
+        df["adj_o_rank"] = df.groupby(snapshot_keys)["adj_o"].rank(ascending=False, method="min")
+    if "adj_d_rank" not in df:
+        df["adj_d_rank"] = df.groupby(snapshot_keys)["adj_d"].rank(ascending=True, method="min")
 
     # Champion viable: top 20 in both offense and defense
-    df["champion_viable"] = (df["adj_o_rank"] <= 20) & (df["adj_d_rank"] <= 20)
+    known = df["adj_o_rank"].notna() & df["adj_d_rank"].notna()
+    df["champion_viable"] = ((df["adj_o_rank"] <= 20) & (df["adj_d_rank"] <= 20)).astype("boolean").where(known)
 
     output_cols = [
         "team_id", "season", "adj_o", "adj_d", "adj_tempo", "luck",

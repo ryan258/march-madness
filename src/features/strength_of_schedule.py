@@ -2,7 +2,7 @@
 
 import pandas as pd
 
-from src.features.column_utils import find_col
+from src.data.boxscores import select_boxscore_columns
 
 
 def compute_strength_of_schedule(team_boxscores: pd.DataFrame) -> pd.DataFrame:
@@ -10,50 +10,30 @@ def compute_strength_of_schedule(team_boxscores: pd.DataFrame) -> pd.DataFrame:
 
     Returns DataFrame with columns: team_id, season, sos
     """
-    df = team_boxscores.copy()
-
-    col_map = {}
-    for col in df.columns:
-        lower = col.lower().replace(" ", "_")
-        if lower != col:
-            col_map[col] = lower
-    if col_map:
-        df = df.rename(columns=col_map)
-
-    team_id_col = find_col(df, ["team_id", "team_uid", "teamid"])
-    season_col = find_col(df, ["season"])
-    points_col = find_col(df, ["team_score", "points", "pts"])
-    opp_id_col = find_col(
-        df, ["opponent_team_id", "opponent_id", "opp_team_id", "opponentteamid"]
-    )
-    opp_points_col = find_col(
-        df, ["opponent_team_score", "opp_points", "opponent_points", "opp_pts"]
-    )
-
-    if team_id_col is None or season_col is None:
-        raise ValueError(f"Cannot find required columns. Available: {list(df.columns)[:20]}")
+    df = select_boxscore_columns(team_boxscores)
+    required = {"team_id", "season", "team_score", "opponent_team_score"}
+    if missing := required - set(df.columns):
+        raise ValueError(f"Cannot compute strength of schedule without: {', '.join(sorted(missing))}")
 
     # Compute each team's win percentage per season
-    if points_col and opp_points_col and opp_points_col in df.columns:
-        df["_win"] = (df[points_col] > df[opp_points_col]).astype(int)
-        df["_point_diff"] = df[points_col] - df[opp_points_col]
-    else:
-        df["_win"] = 0
-        df["_point_diff"] = 0
+    df["_point_diff"] = pd.to_numeric(df["team_score"], errors="coerce") - pd.to_numeric(
+        df["opponent_team_score"], errors="coerce",
+    )
+    df["_win"] = (df["_point_diff"] > 0).where(df["_point_diff"].notna())
 
     team_win_pct = (
-        df.groupby([team_id_col, season_col])["_win"]
+        df.groupby(["team_id", "season"])["_win"]
         .mean()
         .reset_index()
-        .rename(columns={"_win": "_opp_win_pct", team_id_col: "_opp_id"})
+        .rename(columns={"_win": "_opp_win_pct", "team_id": "_opp_id"})
     )
 
     # Join opponent win percentage
-    if opp_id_col and opp_id_col in df.columns:
+    if "opponent_team_id" in df:
         df = df.merge(
             team_win_pct,
-            left_on=[opp_id_col, season_col],
-            right_on=["_opp_id", season_col],
+            left_on=["opponent_team_id", "season"],
+            right_on=["_opp_id", "season"],
             how="left",
         )
         df["_opp_win_pct"] = df["_opp_win_pct"].fillna(0.5)
@@ -64,10 +44,9 @@ def compute_strength_of_schedule(team_boxscores: pd.DataFrame) -> pd.DataFrame:
     df["_weighted_diff"] = df["_point_diff"] * df["_opp_win_pct"]
 
     result = (
-        df.groupby([team_id_col, season_col])
+        df.groupby(["team_id", "season"])
         .agg(sos=("_weighted_diff", "mean"))
         .reset_index()
-        .rename(columns={team_id_col: "team_id", season_col: "season"})
     )
 
     return result[["team_id", "season", "sos"]]

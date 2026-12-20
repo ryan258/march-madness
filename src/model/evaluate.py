@@ -1,99 +1,153 @@
-"""Model evaluation: leave-one-season-out CV, calibration, metrics."""
+"""Held-out season evaluation and calibration."""
 
 import logging
 from pathlib import Path
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.calibration import calibration_curve
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, brier_score_loss, log_loss, roc_auc_score
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
 
+from src.data.tournament_field import tournament_field_from_results
+from src.model.bracket import BracketBuilder, BracketTeam
 from src.model.dataset import DIFF_COLS
+from src.model.predict import symmetric_probabilities
+from src.model.train import fit_logistic, fit_xgboost
 
 logger = logging.getLogger(__name__)
 
 
-def leave_one_season_out_cv(dataset: pd.DataFrame) -> dict:
-    """Perform leave-one-season-out cross-validation.
-
-    Returns dict with per-season and aggregate metrics:
-        accuracy, log_loss, brier_score, auc
-    """
-    seasons = sorted(dataset["season"].unique())
-    results = []
-
-    all_y_true = []
-    all_y_prob = []
-
-    for test_season in seasons:
-        train = dataset[dataset["season"] != test_season]
-        test = dataset[dataset["season"] == test_season]
-
-        if len(train) < 10 or len(test) < 2:
-            continue
-
-        X_train = train[DIFF_COLS].values
-        y_train = train["team_1_win"].values
-        X_test = test[DIFF_COLS].values
-        y_test = test["team_1_win"].values
-
-        pipeline = Pipeline([
-            ("scaler", StandardScaler()),
-            ("clf", LogisticRegression(C=1.0, max_iter=1000, random_state=42)),
-        ])
-        pipeline.fit(X_train, y_train)
-
-        y_prob = pipeline.predict_proba(X_test)[:, 1]
-        y_pred = (y_prob >= 0.5).astype(int)
-
-        acc = accuracy_score(y_test, y_pred)
-        ll = log_loss(y_test, y_prob)
-        brier = brier_score_loss(y_test, y_prob)
-
-        try:
-            auc = roc_auc_score(y_test, y_prob)
-        except ValueError:
-            auc = float("nan")
-
-        results.append({
-            "season": test_season,
-            "accuracy": acc,
-            "log_loss": ll,
-            "brier_score": brier,
-            "auc": auc,
-            "n_games": len(test),
-        })
-
-        all_y_true.extend(y_test)
-        all_y_prob.extend(y_prob)
-
-        logger.info(
-            "Season %d: acc=%.3f, log_loss=%.3f, brier=%.3f, auc=%.3f (n=%d)",
-            test_season, acc, ll, brier, auc, len(test),
-        )
-
-    all_y_true = np.array(all_y_true)
-    all_y_prob = np.array(all_y_prob)
-
-    aggregate = {
-        "accuracy": accuracy_score(all_y_true, (all_y_prob >= 0.5).astype(int)),
-        "log_loss": log_loss(all_y_true, all_y_prob),
-        "brier_score": brier_score_loss(all_y_true, all_y_prob),
-        "auc": roc_auc_score(all_y_true, all_y_prob) if len(np.unique(all_y_true)) > 1 else float("nan"),
+def _metrics(labels: np.ndarray, probabilities: np.ndarray) -> dict:
+    return {
+        "accuracy": float(accuracy_score(labels, probabilities >= 0.5)),
+        "log_loss": float(log_loss(labels, probabilities, labels=[0, 1])),
+        "brier_score": float(brier_score_loss(labels, probabilities)),
+        "auc": float(roc_auc_score(labels, probabilities)) if len(np.unique(labels)) > 1 else None,
     }
+
+
+class _SeedOnlyBracketModel:
+    def __init__(self, model):
+        self.model = model
+
+    def predict_proba(self, values: np.ndarray) -> np.ndarray:
+        return self.model.predict_proba(values[:, [DIFF_COLS.index("seed_diff")]])
+
+
+def _score_historical_brackets(
+    results: pd.DataFrame,
+    features: pd.DataFrame,
+    season: int,
+    model,
+    seed_baseline,
+    round_points: dict[int, int] | None,
+) -> dict[str, int]:
+    field = tournament_field_from_results(results, season)
+    by_team = features.loc[features["season"].eq(season)].set_index("team_id").to_dict("index")
+    teams = [
+        BracketTeam(row.team_id, row.team_name, row.seed, by_team[row.team_id])
+        for row in field.itertuples(index=False)
+    ]
+    games = results.loc[results["season"].eq(season) & results["round"].gt(0)]
+    winners = games["team_1_id"].where(games["team_1_win"].eq(1), games["team_2_id"])
+    actual = set(zip(games["round"], winners))
+
+    def score(bracket_model) -> int:
+        picks = BracketBuilder(bracket_model, round_points).build_bracket(teams)
+        return sum(pick["points"] for pick in picks if (pick["round"], pick["winner_id"]) in actual)
 
     return {
-        "per_season": results,
-        "aggregate": aggregate,
-        "y_true": all_y_true,
-        "y_prob": all_y_prob,
+        "bracket_points": score(model),
+        "baseline_bracket_points": score(_SeedOnlyBracketModel(seed_baseline)),
     }
+
+
+def _evaluate(
+    dataset: pd.DataFrame,
+    model_type: str,
+    chronological: bool,
+    results_data: pd.DataFrame | None = None,
+    features: pd.DataFrame | None = None,
+    round_points: dict[int, int] | None = None,
+) -> dict:
+    fit = {"logistic": fit_logistic, "xgboost": fit_xgboost}[model_type]
+    seasons = sorted(dataset["season"].unique())
+    if len(seasons) < 2:
+        raise ValueError("Evaluation needs at least two complete seasons.")
+    if (results_data is None) != (features is None):
+        raise ValueError("Bracket evaluation needs both historical results and dated features.")
+
+    results = []
+    labels, predictions, baseline_predictions = [], [], []
+    for season in seasons[1:] if chronological else seasons:
+        season_values = dataset["season"]
+        training = dataset.loc[season_values < season if chronological else season_values != season]
+        test = dataset.loc[(season_values == season) & ~dataset["is_mirrored"]]
+        y = test["team_1_win"].to_numpy()
+
+        model = fit(training)
+        model_probability = symmetric_probabilities(model, test[DIFF_COLS].to_numpy())
+
+        seed_baseline = LogisticRegression(max_iter=1000, random_state=42)
+        seed_baseline.fit(training[["seed_diff"]].to_numpy(), training["team_1_win"])
+        baseline_probability = symmetric_probabilities(seed_baseline, test[["seed_diff"]].to_numpy())
+
+        results.append({
+            "season": int(season),
+            "training_seasons": sorted(int(year) for year in training["season"].unique()),
+            "n_games": len(test),
+            **_metrics(y, model_probability),
+            "baseline": _metrics(y, baseline_probability),
+        })
+        if results_data is not None:
+            results[-1].update(_score_historical_brackets(
+                results_data, features, int(season), model, seed_baseline, round_points,
+            ))
+        labels.extend(y)
+        predictions.extend(model_probability)
+        baseline_predictions.extend(baseline_probability)
+
+    y_true = np.asarray(labels)
+    y_prob = np.asarray(predictions)
+    observed, predicted = calibration_curve(y_true, y_prob, n_bins=10)
+    report = {
+        "method": "walk_forward" if chronological else "leave_one_season_out",
+        "n_games": len(y_true),
+        "per_season": results,
+        "aggregate": _metrics(y_true, y_prob),
+        "baseline": _metrics(y_true, np.asarray(baseline_predictions)),
+        "calibration": [
+            {"predicted": float(x), "observed": float(y)}
+            for x, y in zip(predicted, observed)
+        ],
+        "y_true": y_true,
+        "y_prob": y_prob,
+    }
+    if results_data is not None:
+        report.update(
+            bracket_scope="Main draw with actual Opening Round entrants and configured scoring.",
+            mean_bracket_points=float(np.mean([row["bracket_points"] for row in results])),
+            mean_baseline_bracket_points=float(np.mean([row["baseline_bracket_points"] for row in results])),
+        )
+    return report
+
+
+def walk_forward_cv(
+    dataset: pd.DataFrame,
+    model_type: str = "logistic",
+    *,
+    results: pd.DataFrame | None = None,
+    features: pd.DataFrame | None = None,
+    round_points: dict[int, int] | None = None,
+) -> dict:
+    """Test each season once using earlier seasons and count each game once."""
+    return _evaluate(dataset, model_type, True, results, features, round_points)
+
+
+def leave_one_season_out_cv(dataset: pd.DataFrame) -> dict:
+    """Diagnostic season holdout that may train on seasons after the test season."""
+    return _evaluate(dataset, "logistic", chronological=False)
 
 
 def plot_calibration(
@@ -102,31 +156,21 @@ def plot_calibration(
     output_path: str | Path,
     n_bins: int = 10,
 ) -> None:
-    """Plot and save calibration curve."""
+    """Save a calibration plot for callers who prefer an image."""
+    from matplotlib.figure import Figure
+
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-
-    fraction_of_positives, mean_predicted = calibration_curve(
-        y_true, y_prob, n_bins=n_bins
+    observed, predicted = calibration_curve(y_true, y_prob, n_bins=n_bins)
+    fig = Figure(figsize=(12, 5), layout="constrained")
+    calibration, histogram = fig.subplots(1, 2)
+    calibration.plot([0, 1], [0, 1], "k--", label="Perfect calibration")
+    calibration.plot(predicted, observed, "s-", label="Model")
+    calibration.set(
+        xlabel="Mean predicted probability", ylabel="Observed win rate", title="Calibration",
     )
-
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5))
-
-    # Calibration curve
-    ax1.plot([0, 1], [0, 1], "k--", label="Perfectly calibrated")
-    ax1.plot(mean_predicted, fraction_of_positives, "s-", label="Model")
-    ax1.set_xlabel("Mean Predicted Probability")
-    ax1.set_ylabel("Fraction of Positives")
-    ax1.set_title("Calibration Curve")
-    ax1.legend()
-
-    # Histogram of predictions
-    ax2.hist(y_prob, bins=20, edgecolor="black")
-    ax2.set_xlabel("Predicted Probability")
-    ax2.set_ylabel("Count")
-    ax2.set_title("Distribution of Predictions")
-
-    plt.tight_layout()
-    plt.savefig(output_path, dpi=150)
-    plt.close()
+    calibration.legend()
+    histogram.hist(y_prob, bins=20, edgecolor="black")
+    histogram.set(xlabel="Predicted probability", ylabel="Count", title="Predictions")
+    fig.savefig(output_path, dpi=150)
     logger.info("Saved calibration plot to %s", output_path)

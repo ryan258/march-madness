@@ -6,25 +6,36 @@ import pandas as pd
 from src.model.dataset import DIFF_COLS, build_matchup_diffs
 
 
+def symmetric_probabilities(model, values: np.ndarray) -> np.ndarray:
+    """Return complementary team-one probabilities for a batch of differences."""
+    if list(getattr(model, "classes_", [0, 1])) != [0, 1]:
+        raise ValueError("Model classes must be 0 and 1. Retrain the selected model.")
+    probabilities = np.asarray(model.predict_proba(np.concatenate([values, -values])))
+    if probabilities.shape != (2 * len(values), 2):
+        raise ValueError("The model did not return one probability per outcome.")
+    forward, reverse = np.split(probabilities[:, 1], 2)
+    if not np.isfinite(probabilities).all() or np.any((probabilities < 0) | (probabilities > 1)):
+        raise ValueError("The trained model returned an invalid probability.")
+    return (forward + (1 - reverse)) / 2
+
+
 def predict_matchup(
     model,
     team_1_features: dict | pd.Series,
     team_2_features: dict | pd.Series,
 ) -> float:
-    """Predict win probability for team_1 over team_2.
-
-    Returns probability that team_1 wins (0.0 to 1.0).
-    """
+    """Return a matchup probability that complements when the teams are swapped."""
+    expected = getattr(model, "n_features_in_", len(DIFF_COLS))
+    if expected != len(DIFF_COLS):
+        raise ValueError(f"Model expects {expected} inputs. Retrain for the current {len(DIFF_COLS)}.")
     diffs = build_matchup_diffs(
         team_1_features,
         team_2_features,
-        seed_1=team_1_features.get("seed", 8),
-        seed_2=team_2_features.get("seed", 8),
+        seed_1=team_1_features.get("seed"),
+        seed_2=team_2_features.get("seed"),
     )
-
-    X = np.array([[diffs.get(c, 0.0) for c in DIFF_COLS]])
-    prob = model.predict_proba(X)[0, 1]
-    return float(prob)
+    values = np.array([[diffs[column] for column in DIFF_COLS]])
+    return float(symmetric_probabilities(model, values)[0])
 
 
 def predict_all_matchups(
@@ -33,32 +44,29 @@ def predict_all_matchups(
     team_ids: list[str],
     seeds: dict[str, int] | None = None,
 ) -> pd.DataFrame:
-    """Predict win probabilities for all possible matchups between teams.
-
-    Returns DataFrame with columns: team_1_id, team_2_id, team_1_win_prob
-    """
-    if seeds is None:
-        seeds = {}
-
+    """Predict possible pairs among teams with available features."""
+    columns = ["team_1_id", "team_2_id", "team_1_win_prob"]
+    if features.empty:
+        return pd.DataFrame(columns=columns)
+    seeds = seeds or {}
+    feature_rows = features.copy()
+    feature_rows["team_id"] = feature_rows["team_id"].astype(str)
+    if "season" in feature_rows:
+        feature_rows = feature_rows.sort_values("season", kind="stable")
+    feature_rows = feature_rows.drop_duplicates("team_id", keep="last")
+    rows = feature_rows.set_index("team_id").to_dict("index")
+    ids = [str(team_id) for team_id in team_ids]
     results = []
-    for i, t1 in enumerate(team_ids):
-        for t2 in team_ids[i + 1:]:
-            t1_feats = features[features["team_id"] == str(t1)]
-            t2_feats = features[features["team_id"] == str(t2)]
-
-            if t1_feats.empty or t2_feats.empty:
+    for i, first in enumerate(ids):
+        for second in ids[i + 1:]:
+            if first not in rows or second not in rows:
                 continue
-
-            t1_dict = t1_feats.iloc[-1].to_dict()
-            t2_dict = t2_feats.iloc[-1].to_dict()
-            t1_dict["seed"] = seeds.get(str(t1), 8)
-            t2_dict["seed"] = seeds.get(str(t2), 8)
-
-            prob = predict_matchup(model, t1_dict, t2_dict)
+            first_features, second_features = rows[first].copy(), rows[second].copy()
+            first_features["seed"] = seeds.get(first, first_features.get("seed"))
+            second_features["seed"] = seeds.get(second, second_features.get("seed"))
             results.append({
-                "team_1_id": str(t1),
-                "team_2_id": str(t2),
-                "team_1_win_prob": prob,
+                "team_1_id": first,
+                "team_2_id": second,
+                "team_1_win_prob": predict_matchup(model, first_features, second_features),
             })
-
-    return pd.DataFrame(results)
+    return pd.DataFrame(results, columns=columns)
