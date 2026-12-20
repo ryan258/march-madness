@@ -2,6 +2,7 @@
 
 import logging
 import re
+from collections import defaultdict
 
 import pandas as pd
 
@@ -37,17 +38,30 @@ MANUAL_OVERRIDES = {
 }
 
 
+def normalize_team_id(value: object) -> str | None:
+    """Normalize a provider ID without conflating missing values and real teams."""
+    if pd.isna(value):
+        return None
+    text = str(value).strip()
+    uid = re.fullmatch(r"s:\d+~l:\d+~t:(\d+)", text)
+    if uid:
+        text = uid[1]
+    numeric = re.fullmatch(r"(\d+)(?:\.0+)?", text)
+    if numeric:
+        value = int(numeric[1])
+        return str(value) if value > 0 else None
+    if text.casefold() in {"none", "null", "nan", "<na>"}:
+        return None
+    return text if re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]*", text) else None
+
+
 def _normalize_name(name: str) -> str:
-    """Normalize a team name for fuzzy matching."""
-    name = name.strip().lower()
-    # Remove common suffixes/prefixes
-    name = re.sub(r"\s*\(.*?\)\s*", " ", name)
-    # Normalize St./Saint
-    name = re.sub(r"\bst\.\s*", "saint ", name)
-    name = re.sub(r"\bstate\b", "st", name)
-    # Remove extra whitespace
-    name = re.sub(r"\s+", " ", name).strip()
-    return name
+    """Normalize punctuation while retaining geographic qualifiers."""
+    name = name.strip().casefold()
+    name = re.sub(r"[’']", "", name)
+    name = re.sub(r"[^\w]+", " ", name).strip()
+    name = re.sub(r"^st ", "saint ", name)
+    return re.sub(r"\bstate\b", "st", name)
 
 
 def build_name_to_id_mapping(espn_teams_df: pd.DataFrame) -> dict[str, str]:
@@ -59,14 +73,19 @@ def build_name_to_id_mapping(espn_teams_df: pd.DataFrame) -> dict[str, str]:
     Returns:
         dict mapping normalized team names to ESPN team IDs
     """
-    mapping = {}
+    candidates = defaultdict(set)
     for _, row in espn_teams_df.iterrows():
-        tid = str(row["team_id"])
-        name = str(row["team_name"])
-        # Map both raw and normalized names
-        mapping[name.lower()] = tid
-        mapping[_normalize_name(name)] = tid
+        tid = normalize_team_id(row["team_id"])
+        name = row["team_name"]
+        if tid is None or pd.isna(name) or not str(name).strip():
+            continue
+        candidates[str(name).strip().casefold()].add(tid)
+        candidates[_normalize_name(str(name))].add(tid)
 
+    mapping = {name: next(iter(ids)) for name, ids in candidates.items() if len(ids) == 1}
+    ambiguous = sorted(name for name, ids in candidates.items() if len(ids) > 1)
+    if ambiguous:
+        logger.warning("Ignored %d ambiguous team aliases: %s", len(ambiguous), ambiguous[:10])
     return mapping
 
 
@@ -80,26 +99,31 @@ def merge_barttorvik_with_ids(
     """
     df = barttorvik_df.copy()
 
-    def _find_id(name: str) -> str | None:
-        # Try exact match first
-        lower = name.lower()
-        if lower in mapping:
-            return mapping[lower]
+    aliases = defaultdict(set)
+    for source, target in MANUAL_OVERRIDES.items():
+        aliases[_normalize_name(source)].add(_normalize_name(target))
+        aliases[_normalize_name(target)].add(_normalize_name(source))
 
-        # Try manual override
-        if name in MANUAL_OVERRIDES:
-            override = MANUAL_OVERRIDES[name].lower()
-            if override in mapping:
-                return mapping[override]
+    def find_id(name: object) -> str | None:
+        if pd.isna(name):
+            return None
+        raw = str(name).strip().casefold()
+        normalized = _normalize_name(raw)
+        direct = mapping.get(raw) or mapping.get(normalized)
+        if direct is not None:
+            return direct
+        matched = {mapping[alias] for alias in aliases.get(normalized, ()) if alias in mapping}
+        return next(iter(matched)) if len(matched) == 1 else None
 
-        # Try normalized match
-        normalized = _normalize_name(name)
-        if normalized in mapping:
-            return mapping[normalized]
-
-        return None
-
-    df["team_id"] = df["team_name"].apply(_find_id)
+    resolved = df["team_name"].map(find_id)
+    if "team_id" in df:
+        explicit = df["team_id"].map(normalize_team_id)
+        conflict = explicit.notna() & resolved.notna() & explicit.ne(resolved)
+        if conflict.any():
+            raise ValueError("Barttorvik team ID disagrees with the known team name")
+        df["team_id"] = explicit.fillna(resolved)
+    else:
+        df["team_id"] = resolved
 
     unmatched = df[df["team_id"].isna()]
     if not unmatched.empty:

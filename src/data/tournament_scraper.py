@@ -1,18 +1,23 @@
-"""Historical NCAA tournament bracket results scraper."""
+"""Collect complete historical NCAA men's tournament results from ESPN."""
 
 import logging
+import re
+import shutil
+from datetime import datetime, timedelta
 from pathlib import Path
+from uuid import uuid4
 
 import pandas as pd
 
 from src.config import Config
 from src.data.espn_client import ESPNClient
 from src.data.storage import data_exists, load_parquet, save_parquet
+from src.data.tournament_field import TournamentDataError, validate_tournament_results
 
 logger = logging.getLogger(__name__)
 
-# NCAA tournament round mapping (ESPN group IDs / round numbers)
 ROUND_NAMES = {
+    0: "First Four",
     1: "First Round",
     2: "Second Round",
     3: "Sweet 16",
@@ -21,7 +26,7 @@ ROUND_NAMES = {
     6: "Championship",
 }
 
-# March Madness date ranges by season (approximate tournament windows)
+# Historical scoreboard date windows. Selection Sunday feature cutoffs are separate.
 TOURNAMENT_DATES = {
     2018: ("20180313", "20180402"),
     2019: ("20190319", "20190408"),
@@ -32,203 +37,227 @@ TOURNAMENT_DATES = {
     2025: ("20250318", "20250407"),
 }
 
+_TOURNAMENT_HEADLINE = re.compile(
+    r"\b(?:ncaa\s+(?:(?:division i|d-i)\s+)?"
+    r"(?:(?:men(?:'s|’s)?)\s+)?(?:basketball\s+championship|tournament)"
+    r"|men(?:'s|’s)\s+basketball\s+championship)\b"
+)
+_REGION = re.compile(r"\b(east|west|south|midwest)\s+region(?:al)?\b")
+
+
+def load_validated_tournament_results(path: str | Path) -> pd.DataFrame:
+    """Read cached results only when every cached season passes validation."""
+    try:
+        return validate_tournament_results(load_parquet(path))
+    except (OSError, ValueError, ImportError) as exc:
+        raise TournamentDataError(
+            f"Tournament results at {path} are unavailable or invalid. {exc} "
+            "Recover with a validated results refresh before training or generating historical brackets."
+        ) from exc
+
+
+def _load_cache(path: Path) -> tuple[dict[int, pd.DataFrame], bool]:
+    if not data_exists(path):
+        return {}, False
+    try:
+        cached = load_parquet(path)
+    except (OSError, ValueError, ImportError) as exc:
+        logger.warning("Cannot read tournament cache %s: %s", path, exc)
+        return {}, True
+    if cached.empty or "season" not in cached:
+        return {}, True
+
+    year = pd.to_numeric(cached["season"], errors="coerce")
+    valid_year = year.notna() & year.mod(1).eq(0) & year.gt(0)
+    has_invalid = not valid_year.all()
+    valid_seasons = {}
+    for season, rows in cached.loc[valid_year].groupby(year.loc[valid_year]):
+        try:
+            valid_seasons[int(season)] = validate_tournament_results(rows)
+        except TournamentDataError as exc:
+            has_invalid = True
+            logger.warning("Rejecting cached tournament season %d: %s", season, exc)
+    return valid_seasons, has_invalid
+
+
+def _publish_cache(path: Path, seasons: dict[int, pd.DataFrame], has_invalid: bool) -> None:
+    if has_invalid:
+        backup = path.with_name(f"{path.stem}.invalid.{uuid4().hex}{path.suffix}")
+        shutil.copy2(path, backup)
+        logger.warning("Preserved the invalid tournament cache at %s", backup)
+    combined = pd.concat([seasons[year] for year in sorted(seasons)], ignore_index=True)
+    save_parquet(combined, path)
+
+
+def save_validated_tournament_results(results: pd.DataFrame, path: str | Path) -> None:
+    """Import complete seasons without discarding other valid cached seasons."""
+    verified = validate_tournament_results(results)
+    path = Path(path)
+    cached, has_invalid = _load_cache(path)
+    for season, rows in verified.groupby("season"):
+        cached[int(season)] = rows
+    _publish_cache(path, cached, has_invalid)
+
 
 def scrape_tournament_results(
     config: Config, seasons: list[int] | None = None, force_refresh: bool = False
 ) -> pd.DataFrame:
-    """Scrape historical tournament results from ESPN API.
+    """Refresh requested seasons and publish only complete, validated results.
 
-    Returns DataFrame with columns:
-        season, round, seed_1, team_1_id, team_1_name, score_1,
-        seed_2, team_2_id, team_2_name, score_2, team_1_win
+    Existing valid seasons survive a subset refresh or a provider failure. An
+    invalid legacy cache is copied to a sibling backup before any replacement.
     """
-    cache_path = config.tournament_data_path / "tournament_results.parquet"
-    requested_seasons = sorted({int(s) for s in (seasons if seasons is not None else config.seasons)})
-    scrapeable_seasons = [s for s in requested_seasons if s in TOURNAMENT_DATES]
-    skipped_seasons = [s for s in requested_seasons if s not in TOURNAMENT_DATES]
-    if skipped_seasons:
-        logger.info(
-            "Skipping seasons without configured tournament dates: %s",
-            skipped_seasons,
-        )
-
-    cached_full = pd.DataFrame()
-    cached_subset = pd.DataFrame()
-    seasons_to_fetch = scrapeable_seasons
-
-    if data_exists(cache_path) and not force_refresh:
-        cached_full = load_parquet(cache_path)
-        if "season" in cached_full.columns:
-            season_vals = pd.to_numeric(cached_full["season"], errors="coerce")
-            cached_full = cached_full.loc[season_vals.notna()].copy()
-            cached_full["season"] = season_vals.loc[cached_full.index].astype(int)
-            cached_subset = cached_full[cached_full["season"].isin(scrapeable_seasons)].copy()
-
-            cached_seasons = set(cached_subset["season"].unique())
-            seasons_to_fetch = [s for s in scrapeable_seasons if s not in cached_seasons]
-            if not seasons_to_fetch:
-                return cached_subset.reset_index(drop=True)
-            logger.info(
-                "Cached tournament results missing seasons %s; fetching incremental update",
-                seasons_to_fetch,
-            )
-        else:
-            return cached_full
-
-    if not seasons_to_fetch and not cached_subset.empty:
-        return cached_subset.reset_index(drop=True)
-
-    client = ESPNClient(config)
-    all_games: list[dict] = []
-    for season in seasons_to_fetch:
-        logger.info("Scraping tournament results for %d", season)
-        games = _scrape_season(client, season)
-        all_games.extend(games)
-
-    fetched_df = pd.DataFrame(all_games) if all_games else pd.DataFrame()
-    if fetched_df.empty and cached_subset.empty:
-        logger.warning("No tournament results scraped")
+    requested = sorted({int(s) for s in (config.seasons if seasons is None else seasons)} - {2020})
+    if not requested:
         return pd.DataFrame()
 
-    if not fetched_df.empty:
-        if not cached_full.empty and not force_refresh:
-            cache_out = pd.concat([cached_full, fetched_df], ignore_index=True)
-        else:
-            cache_out = fetched_df
+    cache_path = config.tournament_data_path / "tournament_results.parquet"
+    valid_seasons, has_invalid = _load_cache(cache_path)
+    refresh = [s for s in requested if force_refresh or s not in valid_seasons]
+    scrapeable = [s for s in refresh if s in TOURNAMENT_DATES]
+    failed = [f"{s} (no scoreboard dates configured)" for s in refresh if s not in TOURNAMENT_DATES]
+    updated = False
+    if scrapeable:
+        client = ESPNClient(config)
+        for season in scrapeable:
+            try:
+                records = pd.DataFrame(_scrape_season(client, season))
+                valid_seasons[season] = validate_tournament_results(records)
+                updated = True
+            except TournamentDataError as exc:
+                failed.append(f"{season} ({exc})")
 
-        if "game_id" in cache_out.columns:
-            cache_out = cache_out.drop_duplicates(subset=["season", "game_id"], keep="last")
-        else:
-            cache_out = cache_out.drop_duplicates()
-        save_parquet(cache_out, cache_path)
+    if updated:
+        _publish_cache(cache_path, valid_seasons, has_invalid)
 
-    if fetched_df.empty:
-        result = cached_subset
-    elif cached_subset.empty:
-        result = fetched_df
-    else:
-        result = pd.concat([cached_subset, fetched_df], ignore_index=True)
-        if "game_id" in result.columns:
-            result = result.drop_duplicates(subset=["season", "game_id"], keep="last")
-        else:
-            result = result.drop_duplicates()
-
-    if "season" in result.columns:
-        season_vals = pd.to_numeric(result["season"], errors="coerce")
-        result = result.loc[season_vals.isin(scrapeable_seasons)]
-
-    return result.reset_index(drop=True)
+    if failed:
+        raise TournamentDataError(
+            "Tournament refresh could not verify these seasons: " + "; ".join(failed) + ". "
+            "Check the scoreboard windows and source results. Any available validated seasons were retained."
+        )
+    return pd.concat([valid_seasons[s] for s in requested], ignore_index=True)
 
 
 def _scrape_season(client: ESPNClient, season: int) -> list[dict]:
-    """Scrape all tournament games for a single season."""
-    games = []
-
-    if season not in TOURNAMENT_DATES:
-        logger.warning("No tournament dates configured for %d", season)
-        return games
-
+    """Try the date window, then query each date if ESPN returned an incomplete window."""
     start_date, end_date = TOURNAMENT_DATES[season]
+    games: dict[str, dict] = {}
 
-    # Fetch postseason scoreboard
-    data = client.get_scoreboard(
-        date=f"{start_date}-{end_date}",
-        limit=300,
-    )
-    if data is None:
-        # Try fetching by individual dates
-        data = client.get_season_scoreboard(season, season_type=3)
+    def collect(payload: dict | None) -> None:
+        if not isinstance(payload, dict):
+            return
+        for event in payload.get("events", []) or []:
+            game = _parse_tournament_game(event, season)
+            if game is not None:
+                games[game["game_id"]] = game
 
-    if data is None:
-        logger.warning("No scoreboard data for %d", season)
-        return games
+    collect(client.get_scoreboard(date=f"{start_date}-{end_date}", limit=300))
+    try:
+        validate_tournament_results(pd.DataFrame(list(games.values())))
+    except TournamentDataError:
+        day = datetime.strptime(start_date, "%Y%m%d").date()
+        last_day = datetime.strptime(end_date, "%Y%m%d").date()
+        while day <= last_day:
+            collect(client.get_scoreboard(date=day.strftime("%Y%m%d"), limit=200))
+            day += timedelta(days=1)
 
-    events = data.get("events", [])
-    for event in events:
-        game = _parse_tournament_game(event, season)
-        if game is not None:
-            games.append(game)
-
-    logger.info("Found %d tournament games for %d", len(games), season)
-    return games
+    logger.info("Found %d NCAA tournament game records for %d", len(games), season)
+    return list(games.values())
 
 
 def _parse_tournament_game(event: dict, season: int) -> dict | None:
-    """Parse a single tournament game event from ESPN API response."""
+    """Accept finished NCAA tournament games and explicit cancelled advancements."""
     try:
         competition = event["competitions"][0]
-        competitors = competition["competitors"]
-
-        if len(competitors) != 2:
-            return None
-
-        # Determine home/away (ESPN lists home first, away second)
-        teams = {}
-        for comp in competitors:
-            key = "home" if comp.get("homeAway") == "home" else "away"
-            seed_str = comp.get("curatedRank", {}).get("current", "0")
-            try:
-                seed = int(seed_str)
-            except (ValueError, TypeError):
-                seed = 0
-            teams[key] = {
-                "id": int(comp["team"]["id"]),
-                "name": comp["team"].get("displayName", "Unknown"),
-                "seed": seed,
-                "score": int(comp.get("score", 0)),
-                "winner": comp.get("winner", False),
-            }
-
-        # Use first competitor as team_1
-        t1 = teams.get("home", teams.get("away"))
-        t2 = teams.get("away", teams.get("home"))
-        if t1 is None or t2 is None:
-            return None
-
-        # Determine round from notes or season type detail
         round_num = _determine_round(event)
+        if round_num is None:
+            return None
+        event_season = event.get("season", {}).get("year")
+        if event_season is not None and int(event_season) != season:
+            return None
 
+        status = competition.get("status") or event.get("status", {})
+        game_status = status.get("type", {})
+        walkover = game_status.get("name") in {"STATUS_CANCELED", "STATUS_CANCELLED"}
+        if not walkover and game_status.get("completed") is not True:
+            return None
+
+        competitors = competition["competitors"]
+        if len(competitors) != 2 or not event.get("id"):
+            return None
+        t1, t2 = sorted(competitors, key=lambda team: team.get("homeAway") != "home")
+        ids = [str(team["team"]["id"] or "").strip() for team in (t1, t2)]
+        names = [str(team["team"]["displayName"] or "").strip() for team in (t1, t2)]
+        if not all(ids) or not all(names) or ids[0] == ids[1]:
+            return None
+        seeds = [
+            int(str(team.get("seed") or team.get("curatedRank", {}).get("current")))
+            for team in (t1, t2)
+        ]
+        if any(not 1 <= seed <= 16 for seed in seeds):
+            return None
+        if walkover:
+            winners = [team.get("winner") is True for team in (t1, t2)]
+            if sum(winners) != 1:
+                return None
+            score_1, score_2, team_1_win = 0, 0, int(winners[0])
+        else:
+            score_1, score_2 = int(t1["score"]), int(t2["score"])
+            if min(score_1, score_2) < 0 or score_1 == score_2:
+                return None
+            team_1_win = int(score_1 > score_2)
+            if ("winner" in t1 and t1["winner"] != bool(team_1_win)) or (
+                "winner" in t2 and t2["winner"] == bool(team_1_win)
+            ):
+                return None
+
+        region = _REGION.search(" ".join(_tournament_headlines(event)))
         return {
             "season": season,
-            "game_id": event.get("id", ""),
+            "game_id": str(event["id"]),
+            "game_date": competition.get("date") or event.get("date"),
+            "source": "ESPN scoreboard",
             "round": round_num,
-            "seed_1": t1["seed"],
-            "team_1_id": t1["id"],
-            "team_1_name": t1["name"],
-            "score_1": t1["score"],
-            "seed_2": t2["seed"],
-            "team_2_id": t2["id"],
-            "team_2_name": t2["name"],
-            "score_2": t2["score"],
-            "team_1_win": int(t1["winner"]),
+            "region": region.group(1).title() if region else None,
+            "team_1_id": ids[0],
+            "team_1_name": names[0],
+            "seed_1": seeds[0],
+            "score_1": score_1,
+            "team_2_id": ids[1],
+            "team_2_name": names[1],
+            "seed_2": seeds[1],
+            "score_2": score_2,
+            "team_1_win": team_1_win,
+            "walkover": walkover,
         }
-    except (KeyError, IndexError, TypeError):
-        logger.debug("Failed to parse event: %s", event.get("id", "unknown"))
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        logger.debug("Could not parse an NCAA tournament event")
         return None
 
 
-def _determine_round(event: dict) -> int:
-    """Determine tournament round number from ESPN event data."""
-    # Check competition notes for round info
-    notes = event.get("competitions", [{}])[0].get("notes", [])
-    for note in notes:
-        headline = note.get("headline", "").lower()
-        if "championship" in headline and "final four" not in headline:
-            return 6
-        elif "final four" in headline or "semifinal" in headline:
-            return 5
-        elif "elite" in headline:
-            return 4
-        elif "sweet" in headline:
-            return 3
-        elif "second round" in headline:
-            return 2
-        elif "first round" in headline:
+def _tournament_headlines(event: dict) -> list[str]:
+    notes = event["competitions"][0].get("notes", [])
+    headlines = [str(note.get("headline", "")).casefold() for note in notes]
+    return [headline for headline in headlines if _TOURNAMENT_HEADLINE.search(headline)]
+
+
+def _determine_round(event: dict) -> int | None:
+    """Parse tournament rounds from NCAA notes. Unknown events are ineligible."""
+    for headline in _tournament_headlines(event):
+        if "first four" in headline or "opening round" in headline:
+            return 0
+        if re.search(r"\b(?:first|1st) round\b|\bround of 64\b", headline):
             return 1
-
-    # Fallback: check status detail
-    status = event.get("status", {}).get("type", {}).get("detail", "").lower()
-    if "championship" in status:
-        return 6
-
-    return 0  # Unknown round
+        if re.search(r"\b(?:second|2nd) round\b|\bround of 32\b", headline):
+            return 2
+        if re.search(r"\bsweet\s+(?:16|sixteen)\b|\bregional semifinal", headline):
+            return 3
+        if re.search(r"\belite\s+(?:8|eight)\b|\bregional final", headline):
+            return 4
+        if re.search(r"\bnational (?:championship|final)\b|\bchampionship game\b", headline):
+            return 6
+        if "final four" in headline or "national semifinal" in headline:
+            return 5
+        if re.search(r"\s-\s(?:championship|final)$", headline):
+            return 6
+    return None

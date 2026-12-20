@@ -1,15 +1,19 @@
 """Rate-limited Barttorvik API client for advanced team metrics."""
 
 import logging
+import math
 import time
 from pathlib import Path
+from typing import IO
 
+import numpy as np
 import pandas as pd
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-from src.data.storage import save_parquet
+from src.data.storage import load_parquet, save_parquet
+from src.data.team_mapping import build_name_to_id_mapping, merge_barttorvik_with_ids, normalize_team_id
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +92,9 @@ class BarttorvikClient:
         skipped = 0
         for entry in entries:
             parsed = self._parse_entry(entry, season)
-            if parsed is None:
+            if parsed is None or not parsed["team_name"].strip() or not all(
+                parsed[key] is not None and parsed[key] > 0 for key in ("adj_o", "adj_d")
+            ):
                 skipped += 1
                 continue
             rows.append(parsed)
@@ -117,7 +123,7 @@ class BarttorvikClient:
                 )
                 return None
             return {
-                "team_name": str(entry[_TEAM_NAME_IDX]),
+                "team_name": str(entry[_TEAM_NAME_IDX] or "").strip(),
                 "adj_o": self._to_float(entry[_ADJ_O_IDX]),
                 "adj_d": self._to_float(entry[_ADJ_D_IDX]),
                 "adj_tempo": self._to_float(entry[_ADJ_TEMPO_IDX]),
@@ -128,51 +134,131 @@ class BarttorvikClient:
 
         if isinstance(entry, dict):
             return {
-                "team_name": str(entry.get("team", "")),
-                "adj_o": self._to_float(entry.get("adjoe", 0)),
-                "adj_d": self._to_float(entry.get("adjde", 0)),
-                "adj_tempo": self._to_float(entry.get("adj_tempo", 0)),
-                "barthag": self._to_float(entry.get("barthag", 0)),
-                "luck": self._to_float(entry.get("luck", 0)),
+                "team_name": str(entry.get("team", "") or "").strip(),
+                "adj_o": self._to_float(entry.get("adjoe", entry.get("adj_o"))),
+                "adj_d": self._to_float(entry.get("adjde", entry.get("adj_d"))),
+                "adj_tempo": self._to_float(entry.get("adj_tempo")),
+                "barthag": self._to_float(entry.get("barthag")),
+                "luck": self._to_float(entry.get("luck")),
                 "conf": str(entry.get("conf", "")),
             }
 
         return None
 
     @staticmethod
-    def _to_float(value: object, default: float = 0.0) -> float:
+    def _to_float(value: object) -> float | None:
         try:
-            return float(value)
+            number = float(value)
+            return number if math.isfinite(number) else None
         except (TypeError, ValueError):
-            return default
+            return None
 
     def fetch_and_cache(self, season: int, cache_dir: Path) -> pd.DataFrame:
-        """Fetch rankings and cache to parquet."""
-        cache_path = cache_dir / f"barttorvik_{season}.parquet"
+        """Cache live rankings separately from manually dated historical snapshots."""
+        cache_path = Path(cache_dir) / f"barttorvik_live_{season}.parquet"
         df = self.fetch_rankings(season)
-        if not df.empty:
-            save_parquet(df, cache_path)
-            logger.info("Cached Barttorvik data to %s", cache_path)
+        if df.empty:
+            return df
+        if cache_path.exists():
+            try:
+                previous = load_parquet(cache_path)
+                previous_names = set(previous.get("team_name", ()))
+            except (OSError, ValueError):
+                logger.warning("Could not read live Barttorvik cache at %s", cache_path)
+            else:
+                if not previous_names.issubset(df["team_name"]):
+                    logger.warning("Refusing to replace Barttorvik cache with a smaller team field")
+                    return pd.DataFrame()
+        df["fetched_at"] = pd.Timestamp.now(tz="UTC")
+        save_parquet(df, cache_path)
+        logger.info("Cached live Barttorvik data to %s", cache_path)
         return df
 
     @staticmethod
-    def load_from_csv(path: Path) -> pd.DataFrame:
+    def load_from_csv(path: str | Path | IO, *, season: int | None = None) -> pd.DataFrame:
         """Load Barttorvik data from CSV as fallback.
 
-        Validates required columns: adj_o, adj_d, luck, adj_tempo
+        Accepts a local path or an uploaded file. IDs or names identify teams.
         """
-        path = Path(path)
-        if not path.exists():
+        if isinstance(path, (str, Path)) and not Path(path).exists():
             logger.warning("CSV file not found: %s", path)
             return pd.DataFrame()
+        if hasattr(path, "seek"):
+            path.seek(0)
+        return _validate_rankings(pd.read_csv(path, dtype={"team_id": "string"}), season)
 
-        df = pd.read_csv(path)
-        required = {"adj_o", "adj_d", "luck", "adj_tempo"}
-        missing = required - set(df.columns)
-        if missing:
-            raise ValueError(f"CSV missing required columns: {missing}")
 
-        return df
+def _validate_rankings(data: pd.DataFrame, season: int | None) -> pd.DataFrame:
+    rows = data.copy()
+    required = {"adj_o", "adj_d"}
+    missing = required - set(rows.columns)
+    if missing:
+        raise ValueError(f"Barttorvik data missing columns: {', '.join(sorted(missing))}")
+    if "team_id" not in rows and "team_name" not in rows:
+        raise ValueError("Barttorvik data must include team_id or team_name")
+    if "team_name" in rows:
+        rows["team_name"] = rows["team_name"].astype("string").str.strip().replace("", pd.NA)
+    if "team_id" in rows:
+        rows["team_id"] = rows["team_id"].map(normalize_team_id)
+    identity = rows.get("team_id", pd.Series(None, index=rows.index, dtype="object")).notna()
+    identity |= rows.get("team_name", pd.Series(None, index=rows.index, dtype="object")).notna()
+    if not identity.all():
+        raise ValueError("Every Barttorvik row needs a valid team ID or name")
+
+    for column in ("adj_o", "adj_d", "adj_tempo", "luck"):
+        if column not in rows:
+            continue
+        values = pd.to_numeric(rows[column], errors="coerce")
+        valid = values.notna() & np.isfinite(values)
+        if column != "luck":
+            valid &= values > 0
+        if column not in required:
+            valid |= rows[column].isna()
+        if not valid.all():
+            raise ValueError(f"Barttorvik data contains invalid {column} values")
+        rows[column] = values
+
+    if "season" in rows:
+        values = pd.to_numeric(rows["season"], errors="coerce")
+        valid = values.notna() & values.between(1900, 2200) & (values % 1 == 0)
+        if season is not None:
+            valid &= values == season
+        if not valid.all():
+            raise ValueError("Barttorvik data contains an invalid or mismatched season")
+        rows["season"] = values.astype(int)
+    elif season is not None:
+        rows["season"] = season
+    if "as_of" in rows:
+        date_values = pd.to_datetime(rows["as_of"], format="mixed", utc=True, errors="coerce")
+        if date_values.isna().any():
+            raise ValueError("Barttorvik as_of values must be valid dates")
+        rows["as_of"] = date_values
+    return rows
+
+
+def normalize_barttorvik_data(
+    data: pd.DataFrame, season: int, team_lookup: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Validate rankings and resolve aliases to stable, unique IDs for a season."""
+    if data.empty:
+        return pd.DataFrame()
+    rows = _validate_rankings(data, season)
+    snapshot_keys = ["season"] + (["as_of"] if "as_of" in rows else [])
+    # Rank across the source field before excluding names that cannot be mapped.
+    groups = rows.groupby(snapshot_keys)
+    rows["adj_o_rank"] = groups["adj_o"].rank(ascending=False, method="min")
+    rows["adj_d_rank"] = groups["adj_d"].rank(ascending=True, method="min")
+    if "team_name" in rows and team_lookup is not None:
+        mapping = build_name_to_id_mapping(team_lookup)
+        rows = merge_barttorvik_with_ids(rows, mapping)
+    if "team_id" not in rows:
+        return pd.DataFrame()
+
+    rows = rows.loc[rows["team_id"].notna()].copy()
+    key = ["team_id", *snapshot_keys]
+    if rows.duplicated(key).any():
+        raise ValueError("Barttorvik data contains duplicate team IDs for the same snapshot")
+    return rows.reset_index(drop=True)
 
 
 # Backward-compatible alias for existing imports.
