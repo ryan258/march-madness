@@ -23,8 +23,7 @@ def mock_model():
     np.random.seed(42)
     n = 200
     X = np.random.randn(n, len(DIFF_COLS))
-    # Higher seed_diff (last column) -> higher win probability
-    y = (X[:, -1] < 0).astype(int)  # Lower seed number = better
+    y = (X[:, DIFF_COLS.index("seed_diff")] < 0).astype(int)
 
     model = Pipeline([
         ("scaler", StandardScaler()),
