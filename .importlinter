@@ -1,0 +1,24 @@
+; ponytail: .importlinter, not pyproject.toml, because this project has no pyproject. Move it there if one appears.
+[importlinter]
+root_package = src
+
+[importlinter:contract:layers]
+name = app > (model | features) > data; features and model never import each other
+type = layers
+layers =
+    src.app
+    src.model | src.features
+    src.data
+
+[importlinter:contract:core-no-entrypoints]
+name = core never imports entry points (app, __main__, demo)
+type = forbidden
+source_modules =
+    src.data
+    src.features
+    src.model
+    src.config
+forbidden_modules =
+    src.app
+    src.__main__
+    src.demo
