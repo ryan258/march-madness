@@ -1,47 +1,19 @@
-# Execution Context — Pragmatic Paranoia
-> See also: [boundaries.md](boundaries.md) | [state.md](state.md) | [tech-stack.md](tech-stack.md)
+# Execution context and recovery
 
-## Principle: Assume every external call will fail. Every dataset will be incomplete.
+## Work locally
 
-## Error Handling Patterns
+- Use `python -m src status` to check for missing files and rejected tournament results.
+- Run `python -m src demo` for an isolated synthetic example. It prints the app launch command for that workspace.
+- Use `python -m src features` to rebuild from local boxscores or `python -m src prepare` to validate results and train. Add `--refresh` when fetching fresh inputs. The app also offers an explicit live Barttorvik fetch for inspection.
 
-### Pattern 1: Network Calls Return None on Failure
-- `ESPNClient._get()` and `BarttovikClient._get()` catch all `RequestException`
-- 404 → `None` (logged as warning, not error)
-- Any other failure → `None` (logged with `logger.exception`)
-- **Rule**: every caller of `_get()` must check `if result is None` before proceeding
+## Handle failures at the boundary
 
-### Pattern 2: Data Loaders Return Empty DataFrame
-- `sdv_loader`, `tournament_scraper`, `barttorvik_client` all return `pd.DataFrame()` on failure
-- **Rule**: callers must check `df.empty` before merge/compute operations
-- **Rule**: never raise exceptions from data loading — the pipeline must degrade, not crash
+- Provider requests may time out, return incomplete data, or change schema. Validate fetched rows before saving them. ESPN date-window fallback can retrieve individual days, and sportsdataverse can fall back to release assets.
+- Invalid CSVs, inconsistent identities, and partial tournament seasons get actionable errors. Use a verified local import when a provider cannot supply a complete season. See the [input schemas](../data-sources.md).
+- Parquet replacements write a temporary file in the destination directory and replace the destination after a successful write. Keep the existing verified data available through a failed refresh. Tournament imports retain a copy of invalid files they replace.
+- Confirm dated sources precede the feature cutoff. Check the saved model manifest for ordered features, training seasons, and held-out evaluation where available. The app flags legacy artifacts with missing provenance.
+- An unavailable optional XGBoost dependency produces an explicit error when selected. The default Logistic Regression workflow uses the core requirements.
 
-### Pattern 3: Division-by-Zero Guards
-- `compute_possessions()` → `.clip(lower=1)` on possessions count
-- `LeverageBracketBuilder` → `public_pct` floored at `0.01` before division
-- `LeverageBracketBuilder` → `expected_sharers` floored at `1.0`
-- **Rule**: any new division operation must floor the denominator to a safe minimum
+## Resume and verify
 
-### Pattern 4: Missing Feature Absorption
-- `predict_matchup()` uses `.get(key, 0)` for 10 of 11 features; seed uses `.get("seed", 8)`
-- A model trained on fewer features still works — missing diffs default to 0 (neutral)
-- **Rule**: never assume feature completeness at prediction time; always use `.get()` with a sensible default
-
-### Pattern 5: Import Guards for Optional Dependencies
-- `train_xgboost()` wraps `from xgboost import XGBClassifier` in try/except
-- Returns `None` if xgboost unavailable
-- **Rule**: optional dependencies must be import-guarded, never top-level imports
-
-### Pattern 6: Column Name Resilience
-- `_find_col(df, candidates)` tries exact match, then case-insensitive match
-- Used in all four feature modules to absorb upstream schema changes
-- **Rule**: never hardcode a single column name when the source is an external API
-
-## Defensive Checklist for New Code
-> See also: [boundaries.md](boundaries.md) for layer contracts, [state.md](state.md) for mutation rules
-- [ ] External call? Wrap in try/except, return `None` or empty DataFrame
-- [ ] Division? Floor denominator to safe minimum
-- [ ] Column access? Use `_find_col()` or `.get()` with default
-- [ ] New dependency? Import-guard if optional; add to `requirements.txt` if required
-- [ ] Mutating `BracketTeam`? Ensure single-use per bracket run
-- [ ] Writing a file? Verify `Path.parent.mkdir(parents=True, exist_ok=True)` first
+Saved bracket runs retain their inputs, picks, and projections. Reopen them from the sidebar or download their CSV. During changes, run targeted tests against the affected local workflow. Use synthetic inputs to exercise validation and recovery. Treat a successful offline run as verification of the local pipeline. Provider compatibility needs its own live check.

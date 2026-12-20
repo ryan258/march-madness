@@ -1,49 +1,21 @@
-# Architectural Decisions — ETC (Easier to Change)
-> See also: [boundaries.md](boundaries.md) | [state.md](state.md) | [execution-context.md](execution-context.md)
+# Architecture decisions
 
-## Core Decisions
+## Files and local operation
 
-### 1. Diff-Based Features, Not Raw Features
-- Model input is the **difference** between two teams' metrics, not the raw values
-- Makes model scale-invariant and naturally expresses relative matchup strength
-- **ETC**: add a new feature by computing it per-team, then the diff is automatic in `dataset.py`
+Use Parquet for tables, CSV for field and ownership intake, JSON for saved bracket records, and Joblib for models generated locally. The launcher binds Streamlit to localhost. The command-line entry point keeps data preparation available independently of the UI.
 
-### 2. Symmetry Augmentation
-- Every training row is duplicated with signs flipped and label inverted
-- Eliminates positional bias (team_1 vs team_2 ordering is arbitrary)
-- Doubles effective training data from sparse tournament games
-- **ETC**: no special handling needed when adding matchups — augmentation is automatic
+## Separate result labels from bracket slots
 
-### 3. Leave-One-Season-Out CV (LOSO)
-- Standard k-fold would leak temporal information across seasons
-- Each fold holds out an entire season, trains on all others
-- **ETC**: adding a new season requires zero code changes — just append to `config.seasons`
+The field defines who can meet and when. Historical outcomes provide training labels. Completed results can reconstruct a field for replay. A field import can be used before any game completes. The slot validator checks the four region trees, and a historical result also checks that winners advance into the next round.
 
-### 4. Parquet Cache at Every Pipeline Stage
-- Every data fetch and computation step checks `data_exists()` before re-running
-- `force=True` parameter bypasses cache for full rebuild
-- **ETC**: swap a data source by changing the fetch function; cached downstream stages remain valid
+## Symmetric matchup differences
 
-### 5. Barttorvik as Optional Enrichment
-- Advanced metrics (`adj_o`, `adj_d`, `tempo`, `luck`) come from Barttorvik, not ESPN
-- If absent, features impute to zero (neutral matchup contribution)
-- **ETC**: replace Barttorvik with any source that produces the same 4 columns
+Both model fitting and inference use the same ordered eleven differences. Mirrored rows preserve game identity. Grouping by game or season keeps mirrors together. A missing metric on either team contributes a neutral difference. This avoids borrowing a value from a future season.
 
-### 6. Strategy Pattern for Bracket Builders
-- `BracketBuilder` (pure EV) and `LeverageBracketBuilder` (pool-optimized) share the same interface
-- Both accept `list[BracketTeam]` and produce identical output structure
-- **ETC**: add a new strategy by subclassing; UI dropdown already supports it
+## Time-ordered evaluation
 
-### 7. `_find_col()` Column Name Resolution
-- Feature modules try multiple candidate column names (camelCase, snake_case, abbreviations)
-- Absorbs upstream schema drift from sportsdataverse version changes
-- **ETC**: when the upstream API renames a column, add the new name to the candidates list
+Each held-out season uses earlier years for fitting and tuning. Evaluate each actual game once and compare against a seed-only logistic model. Store the result with the model it describes. Keep the all-other-seasons evaluation as a diagnostic Python API.
 
-## Workarounds
+## Fixed-field probabilities and compatible picks
 
-| Issue | Mitigation | Change scope |
-|-------|-----------|--------------|
-| ESPN API undocumented | Retry + backoff on 429/5xx; keyword-scan fallback for round detection | `espn_client.py`, `tournament_scraper.py` |
-| sportsdataverse failures | Direct parquet download from GitHub releases; empty DataFrame on total failure | `sdv_loader.py` |
-| Non-power-of-2 brackets | Pad with BYE teams (seed 16, empty features) | `streamlit_app.py` |
-| Hardcoded constants (`ROUND_WEIGHTS`, `SEED_DEFAULTS`, `TOURNAMENT_DATES`, `MANUAL_OVERRIDES`) | Kept in source near usage; move to `config.yaml` only if they need seasonal updates | Per-module |
+Combine independent subtrees using the matchup model to get each team's marginal win probability at every slot. For each potential winner of a slot, retain the best compatible set of picks below that slot. This supports exact expected-points selection for a resolved field. Ownership modes reuse the topology and use a different scoring objective.

@@ -1,43 +1,19 @@
-# Boundaries — Design by Contract
-> See also: [state.md](state.md) | [execution-context.md](execution-context.md) | [arch-decisions.md](arch-decisions.md)
+# Layer contracts
 
-## Layer Contracts
+## Data
 
-### Data Layer (`src/data/`)
-- **Inputs**: season integers, ESPN team IDs (int), date strings
-- **Outputs**: `pd.DataFrame` or `None`
-- **Contract**: every public function returns `pd.DataFrame()` (empty) on failure, never raises
-- **CONTRACT VIOLATION**: `BarttovikClient.load_from_csv()` raises `ValueError` on missing columns — callers must wrap in try/except to maintain the no-raise guarantee
-- `ESPNClient._get()` returns `None` on 404 (logged as warning), `None` on any `RequestException`
-- All fetched data is cached to parquet before returning — callers may get stale data on re-run
-- `team_mapping.py` bridges Barttorvik names to ESPN IDs; match priority: exact > manual override > normalized
+`src/data` owns provider adapters, normalization, CSV intake, tournament validation, and Parquet I/O. An unavailable provider may return no data. Invalid user inputs or incomplete tournament results raise a validation error with enough information to recover. Raw cache refresh preserves a valid prior season when the incoming data omits prior games. Tournament results pass round, seed, label, and progression checks before becoming training data. A field is a separate slot-ordered input for generating picks.
 
-### Feature Layer (`src/features/`)
-- **Input contract**: `pd.DataFrame` with columns `team_id`, `season`, plus sport-specific stats
-- **Output contract**: `pd.DataFrame` keyed on `(team_id, season)` with named metric columns
-- `builder.py` is the sole orchestrator — it calls all four feature modules and merges results
-- Missing columns handled via `_find_col()` — tries multiple candidate names before defaulting
-- Imputation order: season-grouped median > global median > zero fill
-- `champion_viable` is boolean, never imputed numerically — defaults to `False`
+## Features
 
-### Model Layer (`src/model/`)
-- **dataset.py input**: features.parquet + tournament_results.parquet
-- **dataset.py output**: matchup DataFrame with 11 diff columns + `team_1_win` label
-- **Symmetry invariant**: every row is duplicated with signs flipped — dataset size = 2x game count
-- **predict_matchup() contract**: takes model + two feature dicts, returns `float` in [0, 1]
-- All feature lookups use `.get(key, 0)` — safe for partial feature dicts
-- **BracketBuilder contract**: list of `BracketTeam` objects, count must be power of 2
-- `BracketTeam.reach_prob` is mutated in-place during `build_bracket()` — objects are single-use
+`src/features` builds one row per `(season, team_id)` using dated boxscores before the cutoff. The table records the feature cutoff and each team's last included game. Optional advanced statistics come from an eligible dated snapshot and retain their provenance. Joins validate team-season uniqueness. Missing optional metrics remain missing.
 
-### Presentation Layer (`src/app/`)
-- **Only consumer, never producer** of business logic — imports from all other layers
-- Must never contain computational formulas or ML logic
-- Caching: `@st.cache_data` for DataFrames, `@st.cache_resource` for model objects
-- Pads non-power-of-2 team lists with BYE teams before passing to BracketBuilder
-- Constructs fresh `BracketTeam` lists per bracket run (never reuses mutated objects)
+## Models
 
-## Cross-Layer Rules
-- Layers communicate via `pd.DataFrame` (in-memory) or parquet files (persisted)
-- No shared global state between modules; no singletons
-- Config is read-only after `Config.load()` — never mutated at runtime
-- `config.yaml` is the single source of truth for paths, seasons, scoring, pool settings
+`src/model` constructs one labeled row per played game and a mirrored row with reversed differences and label. Both retain the game ID. The CLI requires feature coverage for every eligible result. Inference uses the same ordered differences and treats a metric as neutral when either side lacks a finite value. The expected-points builder takes resolved teams in slot order and chooses compatible picks from their advancement probabilities. Leverage and Hybrid adjust the scoring objective using public pick estimates.
+
+## App and CLI
+
+`src/__main__.py` coordinates preparation, training, inspection, and launch. `src/app` handles local inputs, loaded artifacts, file-revision-aware caches, results display, and saved runs. It projects a winner for each unresolved opening-round matchup before passing 64 distinct main-draw teams to the bracket builder. Downloads include stable team IDs and slot identifiers.
+
+See [data sources](../data-sources.md), [state](state.md), and [execution context](execution-context.md).

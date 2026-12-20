@@ -1,181 +1,44 @@
-# Data Sources
+# Data sources and local imports
 
-The system ingests data from three external sources, each handled by a dedicated client module.
+Run `python -m src status` to inspect the current results cache, features, models, and saved bracket paths. Data preparation uses local files by default. Add `--refresh` to a preparation command when you want it to fetch provider data.
 
-## 1. ESPN API
+## Historical tournament results
 
-**Module**: `src/data/espn_client.py`
-**Used by**: `src/data/tournament_scraper.py`
+`prepare --results PATH` accepts CSV or Parquet with the following columns.
 
-The ESPN public API provides tournament game results, team info, and rankings.
+| Columns | Meaning |
+|---|---|
+| `season`, `game_id`, `round`, `game_date` | Tournament year, stable game identifier, round number, and ISO game date or timestamp |
+| `team_1_id`, `team_1_name`, `seed_1`, `score_1` | First team and its official seed and score |
+| `team_2_id`, `team_2_name`, `seed_2`, `score_2` | Second team and its official seed and score |
+| `team_1_win` | 1 if team 1 advanced, otherwise 0 |
 
-### Endpoints
+Use team IDs that match the feature file. Use the provider's canonical form for numeric IDs. Keep one row per game. The main bracket must contain 32, 16, 8, 4, 2, and 1 games in rounds 1 through 6, with winners progressing into the next round. Omit opening-round games or include the complete set with round 0. Optional `region` labels the historical regions, and optional `source` records provenance. For an official advancement without a played game, set `walkover` to true, record both scores as 0, and set the advancing team in `team_1_win`. The walkover preserves the bracket path and is excluded from model fitting.
 
-| Endpoint | Method | Usage |
-|---|---|---|
-| Scoreboard | `get_scoreboard(date)` | Fetch games on a specific date |
-| Season Scoreboard | `get_season_scoreboard(season)` | Fetch all postseason games for a year |
-| Teams | `get_teams()` | Fetch all team IDs and names |
-| Team | `get_team(team_id)` | Fetch a single team's info |
-| Rankings | `get_rankings(season)` | Fetch weekly rankings |
-| Game Summary | `get_game_summary(game_id)` | Fetch boxscore for a single game |
-
-### Rate Limiting
-
-- 0.5 seconds between requests (configurable via `config.yaml`)
-- Automatic retry with exponential backoff on 429/5xx errors
-- Maximum 3 retries per request
-
-### Tournament Scraper
-
-`tournament_scraper.py` uses the ESPN client to build a historical dataset of tournament games. It:
-
-1. Fetches postseason scoreboards for each configured season
-2. Parses each game event to extract seeds, scores, and team IDs
-3. Determines the tournament round from ESPN event metadata (notes/headlines)
-4. Caches results to `data/tournaments/tournament_results.parquet`
-
-**Configured seasons**: 2018, 2019, 2021-2025 (2020 cancelled due to COVID)
-
-### Output Schema: `tournament_results.parquet`
-
-| Column | Type | Description |
-|---|---|---|
-| season | int | Tournament year |
-| game_id | str | ESPN game identifier |
-| round | int | 1-6 (First Round through Championship) |
-| seed_1 | int | Team 1 seed |
-| team_1_id | int | ESPN team ID |
-| team_1_name | str | Display name |
-| score_1 | int | Final score |
-| seed_2 | int | Team 2 seed |
-| team_2_id | int | ESPN team ID |
-| team_2_name | str | Display name |
-| score_2 | int | Final score |
-| team_1_win | int | 1 if team 1 won, 0 otherwise |
-
-## 2. sportsdataverse
-
-**Module**: `src/data/sdv_loader.py`
-
-The [sportsdataverse](https://github.com/sportsdataverse/sportsdataverse-py) library provides bulk historical boxscore data for NCAA Men's Basketball.
-
-### Data Types
-
-| Function | Data | Cache File |
-|---|---|---|
-| `load_mbb_team_boxscores()` | Per-team per-game stats | `data/raw/team_boxscores.parquet` |
-| `load_mbb_schedule()` | Game schedules | `data/raw/schedules.parquet` |
-| `load_mbb_player_boxscores()` | Per-player per-game stats | `data/raw/player_boxscores.parquet` |
-
-### Fallback Strategy
-
-1. Try `sportsdataverse.mbb.mbb_loaders` Python API
-2. If import fails or returns empty data, download parquet directly from the [sportsdataverse-data](https://github.com/sportsdataverse/sportsdataverse-data) GitHub releases
-
-### Key Boxscore Columns Used
-
-The feature modules handle flexible column naming (camelCase, snake_case, etc.), but the primary columns used are:
-
-- `team_id` / `team_uid` — Team identifier
-- `season` — Season year
-- `game_date` — Date for sorting (momentum)
-- `team_score` / `points` — Points scored
-- `opponent_team_score` — Points allowed
-- `opponent_team_id` — For SOS computation
-- `field_goals_made`, `field_goals_attempted` — Shooting stats
-- `three_point_field_goals_made` — For eFG% in upset propensity
-- `free_throws_attempted` — For possession estimation
-- `offensive_rebounds` — For possession estimation
-- `turnovers` — For possession estimation and upset propensity
-- `team_conference` — For power conference classification
-
-## 3. Barttorvik
-
-**Module**: `src/data/barttorvik_client.py`
-
-[Barttorvik](https://barttorvik.com/) provides advanced analytics for college basketball, including adjusted efficiency metrics that account for opponent quality and game location.
-
-### Fetching Data
-
-```python
-from src.data.barttorvik_client import BarttovikClient
-
-client = BarttovikClient()
-df = client.fetch_rankings(2025)  # Returns DataFrame
-df = client.fetch_and_cache(2025, Path("data/external"))  # Fetches + saves parquet
+```sh
+python -m src prepare --seasons 2024 2025 --results /path/to/results.csv --features /path/to/features.parquet
 ```
 
-### Rate Limiting
+Training also requires an earlier `boxscore_last_game` and one `feature_cutoff` per season, with each result dated on or after that season's cutoff. The validated results cache lives at `data/tournaments/tournament_results.parquet`. A successful import preserves other valid seasons and keeps a sibling copy of any invalid cache it replaces.
 
-- 1.0 second between requests
-- Retry with backoff on 429/5xx
-- Maximum 3 retries
+`prepare --refresh` uses ESPN scoreboard windows for 2018, 2019, and 2021–2025. The scraper looks for NCAA tournament round notes, official seeds, and completed games or explicit cancelled-game advancements. It can retry a date range one day at a time. If ESPN supplies incomplete or unfamiliar data, the season fails validation and any valid cached copy is retained. Use a complete local import for seasons without a configured window, or when the provider omits a game or an official advancement. The 2020 tournament was cancelled.
 
-### Output Schema
+## Bracket field for generating picks
 
-| Column | Type | Description |
-|---|---|---|
-| team_name | str | Display name (Barttorvik format) |
-| adj_o | float | Adjusted offensive efficiency |
-| adj_d | float | Adjusted defensive efficiency |
-| adj_tempo | float | Adjusted tempo (possessions per 40 min) |
-| barthag | float | Power rating (0-1 scale) |
-| luck | float | Wins above/below expectation |
-| conf | str | Conference name |
-| season | int | Season year |
+Upload a field CSV in the app or place it at `data/fields/field_YEAR.csv`. Its required header is `season,slot,region,team_id,team_name,seed`. Use canonical team IDs and slots 1–64 in bracket order. Adjacent slots play one another, each consecutive group of 16 belongs to a region, and regions 1–2 and 3–4 meet in the semifinals. Preserve the regional paths from the official bracket. For an unresolved opening-round game, include both teams in the same slot with the same seed and region. For a resolved slot, include the advancing team only. Main-draw forecasts for unresolved fields assume the displayed projected opening-round winners.
 
-### CSV Fallback
+Historical fields can also be reconstructed from validated results. A field CSV can be used before any games are played. It contains no outcome labels.
 
-If the API is unavailable, you can load data from a CSV:
+## Team boxscores and features
 
-```python
-df = BarttovikClient.load_from_csv("path/to/barttorvik_2025.csv")
-```
+The main feature pipeline reads `data/raw/team_boxscores.parquet`. `python -m src features --refresh` can fetch the configured seasons through sportsdataverse, with a fallback to its published Parquet assets. The loader normalizes schema aliases, accepts pandas and Polars returns, checks required statistics and dates, and retains a valid cached season when a refresh omits prior games.
 
-Required CSV columns: `adj_o`, `adj_d`, `luck`, `adj_tempo`
+The normalized raw schema requires `season`, `team_id`, `game_date`, `team_score`, `opponent_team_score`, `field_goals_attempted`, `offensive_rebounds`, `turnovers`, and `free_throws_attempted`. Optional opponent IDs, shooting counts, and conference metadata improve the corresponding features. Feature aggregation uses games dated strictly before the configured cutoff, with Selection Sunday defaults for supported historical seasons. The output at `data/processed/features.parquet` records the cutoff and each team's last included game. See the [feature guide](features.md).
 
-### Team Name Mapping
+## Barttorvik rankings and public picks
 
-Barttorvik uses display names ("UConn") while ESPN uses numeric IDs. The `team_mapping.py` module bridges them:
+- **Historical rankings.** Put a dated Parquet snapshot at `data/external/barttorvik_YEAR.parquet` to include it in training features. The builder uses the latest eligible `as_of` date strictly before the feature cutoff. Rankings need `team_id` or `team_name`, plus `adj_o` and `adj_d`. `adj_tempo` and `luck` are optional. Name matching reports unresolved identities. Use explicit team IDs for ambiguous names.
+- **App rankings.** Pool Optimizer accepts dated rankings CSVs for the same season and cutoff. Live fetches are cached separately as `barttorvik_live_YEAR.parquet` for inspection. A fetch timestamp does not establish the date the source values represent.
+- **Public picks.** Pool Optimizer accepts `team_id` or `team_name` and one or more columns `round_1` through `round_6`. Enter percentages from 0 to 100. Missing entries use estimates based on seeds, subject to the field's bracket paths and any supplied values. Check the app's source labels when using a partial CSV.
 
-```python
-from src.data.team_mapping import build_name_to_id_mapping, merge_barttorvik_with_ids
-
-# Build mapping from ESPN team data
-espn_teams = pd.DataFrame({"team_id": ["41"], "team_name": ["Connecticut"]})
-mapping = build_name_to_id_mapping(espn_teams)
-
-# Merge Barttorvik data with ESPN IDs
-barttorvik_df = merge_barttorvik_with_ids(barttorvik_df, mapping)
-```
-
-Name matching uses:
-1. Exact lowercase match
-2. Manual overrides (e.g., "Connecticut" ↔ "UConn", "NC State" ↔ "North Carolina State")
-3. Normalized match (strip St./State, parenthetical suffixes)
-
-Unmatched teams are logged as warnings.
-
-### Caching
-
-Fetched data is cached to `data/external/barttorvik_{season}.parquet`. The feature builder automatically checks for cached Barttorvik data when building features.
-
-## Data Directory Structure
-
-```
-data/
-├── raw/                           # sportsdataverse cache
-│   ├── team_boxscores.parquet
-│   ├── schedules.parquet
-│   └── player_boxscores.parquet
-├── processed/                     # Feature output
-│   └── features.parquet
-├── tournaments/                   # Tournament results
-│   └── tournament_results.parquet
-└── external/                      # Barttorvik cache
-    ├── barttorvik_2024.parquet
-    └── barttorvik_2025.parquet
-```
-
-All data directories are git-ignored. Run the pipeline to regenerate.
+See the [README](../README.md) for setup and the offline demo.

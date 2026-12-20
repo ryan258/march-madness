@@ -1,90 +1,30 @@
-# Happy Path Usage Guide
+# Local operator guide
 
-This guide illustrates the standard "happy path" workflow for using the March Madness Predictor from start to finish. Following these steps will take you from a fresh installation to generating your first optimized bracket.
+## Open the demo
 
-## 1. Setup and Installation
-
-First, clone the repository and set up a Python virtual environment:
+Set up a Python 3.12 environment once from the [README](../README.md). Then run:
 
 ```bash
-git clone <repo-url>
-cd march-madness
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+python -m src demo
+python -m src --config data/demo/config.yaml app
 ```
 
-## 2. Configuration
+Open `http://127.0.0.1:8501`, choose the season, and generate a bracket. The demo creates a synthetic field, feature snapshot, complete tournament results, and a trained model. It is a way to check the local workflow and its outputs. Its metrics describe the synthetic example.
 
-Before running any data ingestion, verify your configuration settings in `config.yaml`. The defaults are generally sensible for a standard prediction run.
+## Prepare real historical inputs
 
-Key settings to check:
+1. Run `python -m src status` to see local results, features, and models. Pick the completed seasons you want to train on. The training command rejects incomplete tournaments and missing feature coverage.
+2. If you have trusted completed results, run `python -m src prepare --seasons 2024 2025 --results /path/to/results.csv`. Parquet is accepted too. A successful import keeps unrelated valid seasons and backs up an invalid results cache before replacement. Check the [result schema](data-sources.md).
+3. With no local raw boxscores, explicitly request provider refresh. Use `python -m src prepare --seasons 2024 2025 --refresh`, optionally with `--results /path/to/results.csv` to use your own tournament results. A refresh can take several minutes. It validates the whole field and will report seasons it cannot recover.
+4. To use a trusted precomputed snapshot, supply `--features /path/to/features.parquet` with the results. Supply one midnight UTC cutoff per season, each team's last observed boxscore date, and the team IDs from the results. The import updates only the seasons in the training request. The builder is the usual way to create this file.
+5. Run `python -m src app`. **Model Performance** shows the training seasons, dated inputs, and the model's held-out metrics where available.
 
-- `seasons`: Ensure the list of seasons you wish to analyze is correct.
-- `pool`: Adjust pool size and optimizer settings if you are generating a bracket for a specific pool.
+The default configuration has known historical ESPN date windows through 2025. For later historical seasons or a provider format that the parser cannot verify, use validated local results. For a prospective season, add its ending year to `seasons`, set its feature cutoff if needed, and run `python -m src features` against local boxscores or use `features --refresh` to request them. Train the model on completed earlier seasons using `prepare --seasons ...`.
 
-## 3. Data Ingestion & Feature Building
+## Import a field and save a bracket
 
-The system needs to fetch historical data from ESPN, SportsDataVerse, and Barttorvik to engineer the 10 core features for each team. This process is fully automated.
+1. In **Bracket View** or **Pool Optimizer**, choose the season and open **Import or replace the field CSV**. Use `season,slot,region,team_id,team_name,seed`. Assign adjacent slots to each opening matchup, one block of 16 slots per region, and place the two regions that meet in each national semifinal next to each other. See the [field schema](data-sources.md).
+2. Generate **Pure EV** from Bracket View, or use **Pool Optimizer** for **Leverage** or **Hybrid**. A public-picks CSV is optional. The app labels estimated values and play-in assumptions.
+3. Download the CSV when needed. The app saves generated runs under `data/runs/` and can reopen them after a restart. Copy the run JSON and the field CSV to your backup location to keep the exact picks and field. Model and feature files can be backed up alongside them to preserve the inputs.
 
-Run the feature builder:
-
-```bash
-python -c "
-from src.config import Config
-from src.features.builder import build_features
-
-config = Config.load()
-# This fetches raw data, computes features, and saves them to processed_data/features.parquet
-features = build_features(config)
-print(f'Successfully calculated features for {len(features)} team-seasons.')
-"
-```
-
-## 4. Model Training
-
-With features built, the next step is to construct the historical matchup dataset and train the Logistic Regression model using GridSearchCV.
-
-Run the training pipeline:
-
-```bash
-python -c "
-from src.config import Config
-from src.data.storage import load_parquet
-from src.model.dataset import build_matchup_dataset
-from src.model.train import train_logistic
-
-config = Config.load()
-features = load_parquet(config.processed_data_path / 'features.parquet')
-tournament = load_parquet(config.tournament_data_path / 'tournament_results.parquet')
-
-# Augments the dataset with symmetrical diffs for unbiased training
-dataset = build_matchup_dataset(tournament, features)
-
-# Trains the primary LogisticRegression model and saves it to models/
-model = train_logistic(dataset, config.models_path)
-print('Model training complete and saved.')
-"
-```
-
-## 5. View and Export Brackets via UI
-
-The most interactive way to generate and explore your bracket is through the Streamlit UI. The UI will automatically load your trained model and the latest team features.
-
-Launch the Streamlit app:
-
-```bash
-streamlit run src/app/streamlit_app.py
-```
-
-### Navigating the UI
-
-- **Bracket View Tab**: Visualizes the predicted tournament tree based on pure Expected Value (EV).
-- **Matchup Explorer Tab**: Select any two teams to see the model's head-to-head win probability and feature comparisons.
-- **Pool Optimizer Tab**: Utilize the `LeverageBracketBuilder` to generate a contrarian bracket tailored to your pool size, integrating public pick percentages and champion viability filters.
-- **Export**: Use the export buttons within the UI to download your optimal brackets as a CSV file to easily transfer them to your pool hosting site.
-
-## 6. Next Steps
-
-- **Experiment**: Try tweaking the `config.yaml` pool settings (e.g., `luck_fade_threshold` or `early_round_chalk_threshold`) and observing how the leverage bracket adapts in the Streamlit UI.
-- **Cross-Validation**: If you want to evaluate the model's historical accuracy, run the Leave-One-Season-Out (LOSO) cross-validation script located in `src/model/evaluate.py`.
+To stop Streamlit, press Control-C in its terminal. To reopen the same local workspace, run the same app command again. `python -m src --config /path/to/config.yaml app` opens a separate workspace. Paths inside that configuration resolve relative to the configuration file.

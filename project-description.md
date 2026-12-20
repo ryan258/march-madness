@@ -1,5 +1,7 @@
 # **Project: Automated NCAAM Bracketology & Predictive Modeling**
 
+> Original project brief. The [README](README.md) and [architecture](docs/architecture.md) describe the current implementation.
+
 ## **1\. Project Overview**
 
 This project aims to build an end-to-end automated system that scrapes NCAA Men’s College Basketball (NCAAM) data via ESPN’s undocumented API endpoints to predict March Madness tournament outcomes. By combining high-velocity game data with predictive indices like ESPN’s Basketball Power Index (BPI), the model generates win probabilities for any 64-team bracket configuration.
