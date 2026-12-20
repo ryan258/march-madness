@@ -20,6 +20,9 @@ paths:
   raw_data: "data/raw"
   processed_data: "data/processed"
   tournament_data: "data/tournaments"
+  external_data: "data/external"
+  fields: "data/fields"
+  runs: "data/runs"
   models: "models"
 
 power_conferences:
