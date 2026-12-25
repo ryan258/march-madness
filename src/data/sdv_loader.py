@@ -142,32 +142,3 @@ def load_mbb_schedule(seasons: list[int], cache_dir: str | Path) -> pd.DataFrame
     result = pd.concat(frames, ignore_index=True)
     save_parquet(result, cache_path)
     return result
-
-
-def load_mbb_player_boxscores(
-    seasons: list[int], cache_dir: str | Path
-) -> pd.DataFrame:
-    """Load player boxscore data for given seasons."""
-    cache_path = Path(cache_dir) / "player_boxscores.parquet"
-    if data_exists(cache_path):
-        return load_parquet(cache_path)
-
-    frames = []
-    for season in seasons:
-        try:
-            from sportsdataverse.mbb import mbb_loaders
-
-            df = _as_pandas(mbb_loaders.load_mbb_player_boxscore(seasons=[season]))
-        except Exception:
-            df = pd.DataFrame()
-        if df.empty:
-            df = _fallback_download(season, "player_boxscore")
-        if df is not None and not df.empty:
-            frames.append(df)
-
-    if not frames:
-        return pd.DataFrame()
-
-    result = pd.concat(frames, ignore_index=True)
-    save_parquet(result, cache_path)
-    return result

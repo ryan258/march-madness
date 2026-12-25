@@ -36,37 +36,3 @@ def predict_matchup(
     )
     values = np.array([[diffs[column] for column in DIFF_COLS]])
     return float(symmetric_probabilities(model, values)[0])
-
-
-def predict_all_matchups(
-    model,
-    features: pd.DataFrame,
-    team_ids: list[str],
-    seeds: dict[str, int] | None = None,
-) -> pd.DataFrame:
-    """Predict possible pairs among teams with available features."""
-    columns = ["team_1_id", "team_2_id", "team_1_win_prob"]
-    if features.empty:
-        return pd.DataFrame(columns=columns)
-    seeds = seeds or {}
-    feature_rows = features.copy()
-    feature_rows["team_id"] = feature_rows["team_id"].astype(str)
-    if "season" in feature_rows:
-        feature_rows = feature_rows.sort_values("season", kind="stable")
-    feature_rows = feature_rows.drop_duplicates("team_id", keep="last")
-    rows = feature_rows.set_index("team_id").to_dict("index")
-    ids = [str(team_id) for team_id in team_ids]
-    results = []
-    for i, first in enumerate(ids):
-        for second in ids[i + 1:]:
-            if first not in rows or second not in rows:
-                continue
-            first_features, second_features = rows[first].copy(), rows[second].copy()
-            first_features["seed"] = seeds.get(first, first_features.get("seed"))
-            second_features["seed"] = seeds.get(second, second_features.get("seed"))
-            results.append({
-                "team_1_id": first,
-                "team_2_id": second,
-                "team_1_win_prob": predict_matchup(model, first_features, second_features),
-            })
-    return pd.DataFrame(results, columns=columns)

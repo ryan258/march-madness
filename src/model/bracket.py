@@ -1,9 +1,7 @@
 """Tournament probabilities and compatible picks for a fixed bracket field."""
 
-import csv
 import math
 from dataclasses import dataclass
-from pathlib import Path
 
 import pandas as pd
 
@@ -198,18 +196,6 @@ class BracketBuilder:
 
         return previous[0], len(rounds)
 
-    def export_picks_csv(self, picks: list[dict], output_path: str | Path) -> None:
-        """Export pick identities, probabilities, and scores."""
-        output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        columns = list(dict.fromkeys(key for pick in picks for key in pick))
-        if not columns:
-            return
-        with output_path.open("w", newline="", encoding="utf-8") as handle:
-            writer = csv.DictWriter(handle, fieldnames=columns)
-            writer.writeheader()
-            writer.writerows(picks)
-
 
 class LeverageBracketBuilder(BracketBuilder):
     """Choose compatible picks using a round-weighted public-ownership heuristic."""
@@ -312,77 +298,3 @@ class LeverageBracketBuilder(BracketBuilder):
         if viable:
             return viable, "champion eligibility filter"
         return plans, "no eligible title pick available under current rules"
-
-
-def _feature_rows(features: pd.DataFrame) -> dict[str, dict]:
-    if features.empty:
-        return {}
-    frame = features.copy()
-    frame["team_id"] = frame["team_id"].astype(str)
-    if "season" in frame:
-        frame = frame.sort_values("season", kind="stable")
-    return frame.drop_duplicates("team_id", keep="last").set_index("team_id").to_dict("index")
-
-
-def build_bracket_from_features(
-    model,
-    features: pd.DataFrame,
-    bracket_teams: list[dict],
-    round_points: dict[int, int] | None = None,
-) -> list[dict]:
-    """Build expected-points picks from team dictionaries in resolved slot order."""
-    rows = _feature_rows(features)
-    teams = [
-        BracketTeam(
-            team["team_id"], team["name"], team["seed"],
-            rows.get(str(team["team_id"]), {}),
-        )
-        for team in bracket_teams
-    ]
-    return BracketBuilder(model, round_points).build_bracket(teams)
-
-
-def build_leverage_bracket_from_features(
-    model,
-    features: pd.DataFrame,
-    bracket_teams: list[dict],
-    pool_size: int = 285,
-    round_points: dict[int, int] | None = None,
-    champion_filter: bool = True,
-    luck_fade_threshold: float = 3.0,
-    public_picks_csv: pd.DataFrame | None = None,
-) -> list[dict]:
-    """Build public-ownership picks from team dictionaries in resolved slot order."""
-    from src.data.public_picks import PublicPicksLoader, field_pick_percentages
-
-    rows = _feature_rows(features)
-    estimates = {}
-    if len(bracket_teams) == 64:
-        identities = [
-            (str(team["team_id"]), team.get("name", str(team["team_id"])), team["seed"])
-            for team in bracket_teams
-        ]
-        estimates, _ = field_pick_percentages(identities, public_picks_csv)
-    teams = []
-    for team in bracket_teams:
-        team_id = str(team["team_id"])
-        name = team.get("name", team_id)
-        seed = team["seed"]
-        features = rows.get(team_id, {})
-        public_pct = team.get("public_pick_pct")
-        if public_pct is None:
-            public_pct = estimates.get(team_id)
-            if public_pct is None:
-                public_pct = PublicPicksLoader.get_pick_pct_for_team(
-                    seed, name, public_picks_csv, team_id=team_id,
-                )
-        viability = team.get("champion_viable", features.get("champion_viable"))
-        teams.append(BracketTeam(
-            team_id, name, seed, features, public_pct,
-            bool(viability) if pd.notna(viability) else None,
-        ))
-
-    builder = LeverageBracketBuilder(
-        model, pool_size, round_points, champion_filter, luck_fade_threshold,
-    )
-    return builder.build_bracket(teams)

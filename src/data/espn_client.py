@@ -63,31 +63,3 @@ class ESPNClient:
         if week is not None:
             params["week"] = str(week)
         return self._get(self.config.espn.rankings_url, params=params)
-
-    def get_teams(self, limit: int = 400) -> dict | None:
-        """Fetch all teams."""
-        return self._get(self.config.espn.teams_url, params={"limit": str(limit)})
-
-    def get_game_summary(self, game_id: str) -> dict | None:
-        """Fetch game summary/boxscore."""
-        url = (
-            "https://site.api.espn.com/apis/site/v2/sports/basketball/"
-            f"mens-college-basketball/summary?event={game_id}"
-        )
-        return self._get(url)
-
-    def get_season_scoreboard(
-        self, season: int, season_type: int = 3, limit: int = 200
-    ) -> dict | None:
-        """Fetch tournament games for a season.
-
-        season_type: 2=regular season, 3=postseason
-        """
-        return self._get(
-            self.config.espn.scoreboard_url,
-            params={
-                "dates": str(season),
-                "seasontype": str(season_type),
-                "limit": str(limit),
-            },
-        )
